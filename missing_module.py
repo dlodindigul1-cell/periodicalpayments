@@ -198,7 +198,7 @@ def _build_report(cur, magazine, dfrom, dto, lang="", only=False, unmatched=None
 
     cur.execute(
         "SELECT l.code AS lcode, l.name AS lname, l.name_en, l.librarian_name, l.librarian_name_en, l.phone, "
-        "       l.address, l.address_en, s.magazine, s.expected_date "
+        "       l.address, l.address_en, l.category, s.magazine, s.expected_date "
         "FROM lib_schedule s JOIN lib_libraries l ON l.code = s.code "
         "JOIN lib_receipts r ON r.code=s.code AND r.magazine=s.magazine AND r.expected_date=s.expected_date "
         "WHERE s.expected_date BETWEEN %s AND %s AND r.status = 'Not received' "
@@ -239,6 +239,9 @@ def _build_report(cur, magazine, dfrom, dto, lang="", only=False, unmatched=None
                 "date": lm.fmt_d(r["expected_date"]),
                 "phone": r["phone"] or "",
                 "address": _addr(r["address_en"] or r["address"]),
+                # நூலகம் வாரியான அறிக்கைக்கு (தமிழ் காட்சி) — மற்ற பயன்பாடுகள் இவற்றைப் பயன்படுத்துவதில்லை
+                "libraryTa": r["lname"] or "", "librarianTa": r["librarian_name"] or "",
+                "addressTa": _addr(r["address"]), "category": r["category"] or "",
             })
         groups.append({"magazine": m["name"], "lang": m["lang"], "vendorCode": m["code"], "email": m["email"],
                        "aliases": aliases.get(m["name"], []), "labels": lab,
@@ -1117,6 +1120,198 @@ def api_missing_libraries_export():
                     headers={"Content-Disposition": "attachment; filename=library_directory_%s_%s.%s" % (lang, stamp, ext)})
 
 
+# ---- ③ நூலகம் வாரியாக வராத இதழ்கள் — திரை + Excel / PDF ------------------------------------------------ #
+BL_LABELS = {
+    "ta": {"title": "நூலகம் வாரியாக வராத இதழ்கள்", "office": "மாவட்ட நூலக அலுவலகம், திண்டுக்கல்",
+           "sno": "வ.எண்.", "code": "நூலகக் குறியீடு", "lib": "நூலகம்", "librarian": "நூலகர் பெயர்",
+           "phone": "தொலைபேசி எண்", "addr": "முகவரி", "mag": "இதழ்", "dates": "இதழ் வராத தேதிகள்",
+           "items": "வராத இதழ்கள் (தேதிகள்)", "page": "பக்கம்", "date": "நாள்", "range": "காலம்",
+           "libs": "மொத்த நூலகங்கள்", "entries": "மொத்த வராத இதழ் பதிவுகள்", "none": "வராத இதழ்கள் இல்லை"},
+    "en": {"title": "Missing Issues - Library wise", "office": "District Library Office, Dindigul",
+           "sno": "S.No.", "code": "Library Code", "lib": "Library", "librarian": "Librarian",
+           "phone": "Phone", "addr": "Address", "mag": "Magazine", "dates": "Issue Dates Not Received",
+           "items": "Missing Issues (Dates)", "page": "Page", "date": "Date", "range": "Period",
+           "libs": "Total libraries", "entries": "Total missing entries", "none": "No missing issues"},
+}
+
+
+def _bl_args(src):
+    """-> (dfrom, dto, lang(ta|en), mlang(''|ta|en), q) ; src = request.args"""
+    dto = lm.parse_iso(src.get("to")) or lm.today_ist()
+    dfrom = lm.parse_iso(src.get("from")) or (dto - timedelta(days=30))
+    lang = "en" if (src.get("lang") or "ta").lower() == "en" else "ta"
+    mlang = (src.get("mlang") or "").strip()
+    mlang = mlang if mlang in ("ta", "en") else ""
+    return dfrom, min(dto, lm.today_ist()), lang, mlang, (src.get("q") or "").strip()
+
+
+def _build_by_library(cur, dfrom, dto, lang, mlang, q, unmatched=None):
+    """_build_report-ன் இதழ் வாரியான முடிவை நூலகக் குறியீடு வாரியாக மாற்றுகிறது (அதே 'வராத' விதி, அதே இதழ்ப் பெயர் பொருத்தம்).
+    -> list[{sno, code, library, category, librarian, phone, address, items:[{magazine, lang, dates:[...]}], total}]"""
+    groups = _build_report(cur, ALL_MAGS, dfrom, dto, mlang, False, unmatched) or []
+    en = lang == "en"
+    libs = {}
+    for g in groups:
+        for r in g["rows"]:
+            L = libs.get(r["code"])
+            if L is None:
+                L = libs[r["code"]] = {
+                    "code": r["code"], "category": r["category"], "phone": r["phone"],
+                    "library": (r["library"] if en else (r["libraryTa"] or r["library"])),
+                    "librarian": (r["librarian"] if en else (r["librarianTa"] or r["librarian"])),
+                    "address": (r["address"] if en else (r["addressTa"] or r["address"])),
+                    "_all": _key("%s %s %s" % (r["code"], r["library"], r["libraryTa"])), "_m": {}}
+            L["_m"].setdefault(g["magazine"], {"magazine": g["magazine"], "lang": g["lang"], "dates": []})["dates"].append(r["date"])
+    qk = _key(q)
+    out = []
+    for L in libs.values():
+        if qk and qk not in L["_all"]:
+            continue
+        L["items"] = sorted(L.pop("_m").values(), key=lambda x: _key(x["magazine"]))
+        L["total"] = sum(len(i["dates"]) for i in L["items"])
+        L.pop("_all")
+        out.append(L)
+    out.sort(key=lambda x: (lm._category_sort_key(x["category"]), x["code"]))
+    for i, x in enumerate(out, start=1):
+        x["sno"] = i
+    return out
+
+
+def _run_by_library(src, unmatched=None):
+    """-> (libs, dfrom, dto, lang, error_response|None)"""
+    dfrom, dto, lang, mlang, q = _bl_args(src)
+    if dfrom > dto:
+        return None, dfrom, dto, lang, (jsonify({"success": False, "message": "'தேதி முதல்' என்பது 'தேதி வரை'-க்கு முந்தையதாக இருக்க வேண்டும்."}), 400)
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            libs = _build_by_library(cur, dfrom, dto, lang, mlang, q, unmatched)
+    finally:
+        conn.close()
+    return libs, dfrom, dto, lang, None
+
+
+@miss_bp.route("/api/admin/missing/by-library")
+@_api
+def api_missing_by_library():
+    unmatched = {}
+    libs, dfrom, dto, lang, err = _run_by_library(request.args, unmatched)
+    if err:
+        return err
+    return jsonify({"success": True, "from": lm.fmt_d(dfrom), "to": lm.fmt_d(dto), "libraries": libs,
+                    "entries": sum(x["total"] for x in libs),
+                    "unmatched": [{"name": k, "count": v} for k, v in sorted(unmatched.items())]})
+
+
+def _bl_item_text(items):
+    return "\n".join("%s: %s" % (i["magazine"], ", ".join(i["dates"])) for i in items)
+
+
+def _bl_xlsx(libs, lab, dfrom, dto):
+    import xlsxwriter
+    buf = io.BytesIO()
+    wb = xlsxwriter.Workbook(buf, {"in_memory": True})
+    ws = wb.add_worksheet("Missing by library")
+    ttl = wb.add_format({"bold": True, "font_size": 14, "align": "center", "valign": "vcenter"})
+    sub = wb.add_format({"font_size": 10, "align": "center", "font_color": "#44506f"})
+    head = wb.add_format({"bold": True, "bg_color": "#1e4d8c", "font_color": "#ffffff", "border": 1,
+                          "text_wrap": True, "align": "center", "valign": "vcenter"})
+    cell = wb.add_format({"border": 1, "text_wrap": True, "valign": "top", "num_format": "@"})
+    num = wb.add_format({"border": 1, "valign": "top", "align": "center"})
+    keys = ["sno", "code", "lib", "librarian", "phone", "addr", "mag", "dates"]
+    ws.merge_range(0, 0, 0, len(keys) - 1, lab["office"] + " - " + lab["title"], ttl)
+    entries = sum(x["total"] for x in libs)
+    ws.merge_range(1, 0, 1, len(keys) - 1, "%s: %s – %s   |   %s: %d   |   %s: %d" % (
+        lab["range"], lm.fmt_d(dfrom), lm.fmt_d(dto), lab["libs"], len(libs), lab["entries"], entries), sub)
+    ws.set_row(0, 24)
+    for c, k in enumerate(keys):
+        ws.write(3, c, lab[k], head)
+    ws.set_row(3, 28)
+    r = 4
+    for x in libs:                       # ஒரு நூலகம் + ஒரு இதழ் = ஒரு வரிசை (Filter / Sort செய்ய வசதியாக)
+        for it in x["items"]:
+            ws.write_number(r, 0, x["sno"], num)
+            for c, v in enumerate([x["code"], x["library"], x["librarian"], x["phone"], x["address"],
+                                   it["magazine"], ", ".join(it["dates"])], start=1):
+                ws.write_string(r, c, v, cell)
+            r += 1
+    if not libs:
+        ws.merge_range(4, 0, 4, len(keys) - 1, lab["none"], cell)
+    for c, w in enumerate([8, 16, 36, 24, 18, 34, 30, 34]):
+        ws.set_column(c, c, w)
+    ws.freeze_panes(4, 0)
+    ws.autofilter(3, 0, max(r - 1, 4), len(keys) - 1)
+    ws.set_landscape()
+    ws.set_paper(9)
+    ws.fit_to_pages(1, 0)
+    ws.repeat_rows(3)
+    wb.close()
+    return buf.getvalue()
+
+
+def _bl_pdf(libs, lab, dfrom, dto):
+    from fpdf import FPDF
+    from fpdf.fonts import FontFace
+
+    class _Pdf(FPDF):
+        def footer(self):
+            self.set_y(-10)
+            self.set_font("Tamil", size=8)
+            self.cell(0, 5, "%s %d / {nb}" % (lab["page"], self.page_no()), align="C")
+
+    pdf = _Pdf(orientation="L", unit="mm", format="A4")
+    pdf.set_margins(10, 10, 10)
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.add_font("Tamil", "", FONT_REG)
+    pdf.add_font("Tamil", "B", FONT_BOLD)
+    pdf.set_text_shaping(True)
+    pdf.alias_nb_pages()
+    pdf.add_page()
+    pdf.set_font("Tamil", "B", 14)
+    pdf.cell(0, 8, lab["office"], align="C", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Tamil", "B", 12)
+    pdf.cell(0, 7, lab["title"], align="C", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Tamil", size=9)
+    pdf.cell(0, 6, "%s: %s – %s   |   %s: %d   |   %s: %d" % (
+        lab["range"], lm.fmt_d(dfrom), lm.fmt_d(dto), lab["libs"], len(libs), lab["entries"],
+        sum(x["total"] for x in libs)), align="C", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(2)
+    pdf.set_font("Tamil", size=8)
+    widths = (13, 22, 46, 30, 30, 56, 80)          # மொத்தம் 277 மி.மீ (A4 landscape - 20)
+    head_style = FontFace(emphasis="BOLD", color=(255, 255, 255), fill_color=(30, 77, 140))
+    with pdf.table(col_widths=widths, text_align=("CENTER",) + ("LEFT",) * 6, headings_style=head_style,
+                   line_height=4.4, padding=1, borders_layout="ALL") as table:
+        h = table.row()
+        for k in ("sno", "code", "lib", "librarian", "phone", "addr", "items"):
+            h.cell(lab[k], align="C")
+        for x in libs:
+            r = table.row()
+            for v in (str(x["sno"]), x["code"], x["library"], x["librarian"], x["phone"], x["address"], _bl_item_text(x["items"])):
+                r.cell(v)
+    return bytes(pdf.output())
+
+
+@miss_bp.route("/api/admin/missing/by-library-export")
+@_api
+def api_missing_by_library_export():
+    """நூலகம் வாரியாக வராத இதழ்கள் — format=xlsx|pdf, from, to, lang=ta|en, mlang=ta|en, q."""
+    fmt = (request.args.get("format") or "xlsx").lower()
+    libs, dfrom, dto, lang, err = _run_by_library(request.args)
+    if err:
+        return err
+    lab = BL_LABELS[lang]
+    try:
+        if fmt == "pdf":
+            body, mime, ext = _bl_pdf(libs, lab, dfrom, dto), "application/pdf", "pdf"
+        else:
+            body, mime, ext = _bl_xlsx(libs, lab, dfrom, dto), \
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"
+    except ImportError as e:
+        return jsonify({"success": False, "message": "தேவையான நூலகம் இல்லை: %s (requirements.txt-ஐ நிறுவவும்)" % e}), 500
+    return Response(body, mimetype=mime, headers={"Content-Disposition": "attachment; filename=missing_by_library_%s_%s.%s" % (
+        dfrom.isoformat(), dto.isoformat(), ext)})
+
+
 MISSING_HTML = """<!DOCTYPE html><html lang="ta"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>வராத இதழ்கள் விவரம்</title>
 <style>""" + lm.BASE_CSS + """
@@ -1139,6 +1334,7 @@ td input{padding:5px 7px;font-size:13px;width:100%;min-width:110px}
 <div class="tabs noprint">
   <button class="tab on" id="t1" onclick="tab(1)">① இதழ் வாரியாக வராத இதழ்கள்</button>
   <button class="tab" id="t2" onclick="tab(2)">② Email இல்லாத இதழ்கள்</button>
+  <button class="tab" id="t3" onclick="tab(3)">③ நூலகம் வாரியாக வராத இதழ்கள்</button>
 </div>
 
 <div class="card" id="p1">
@@ -1173,6 +1369,27 @@ td input{padding:5px 7px;font-size:13px;width:100%;min-width:110px}
   <div class="scroll"><table><thead><tr><th>#</th><th>இதழ்</th><th>Vendor பெயர்</th><th>Vendor Code</th><th>Email</th><th></th></tr></thead><tbody id="etb"></tbody></table></div>
 </div>
 
+<div class="card" id="p3" style="display:none">
+  <h2>③ நூலகம் வாரியாக வராத இதழ்கள்</h2>
+  <p class="muted" style="margin:0 0 8px">ஒவ்வொரு நூலகத்தின் கீழும் அந்த நூலகத்துக்கு வராத இதழ்களும் தேதிகளும் வரும் (① போலவே நூலகர் / Admin "Not received" எனக் குறித்தவை). Excel / PDF-ஆகப் பதிவிறக்கலாம்.</p>
+  <div class="flt noprint">
+    <div><label>தேதி முதல்</label><input type="date" id="dfrom3"></div>
+    <div><label>தேதி வரை</label><input type="date" id="dto3"></div>
+    <div><label>இதழ் மொழி</label><select id="mlang3"><option value="">அனைத்தும்</option><option value="ta">தமிழ்</option><option value="en">English</option></select></div>
+    <div><label>காட்சி / பதிவிறக்க மொழி</label><select id="lang3"><option value="ta">தமிழ்</option><option value="en">English</option></select></div>
+    <div><label>நூலகம் தேடல்</label><input type="text" id="q3" placeholder="நூலகப் பெயர் / குறியீடு"></div>
+  </div>
+  <div class="noprint" style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+    <button onclick="loadByLib()">📋 காட்டு</button>
+    <button class="alt sm" onclick="dlByLib('xlsx')">⬇️ Excel</button>
+    <button class="alt sm" onclick="dlByLib('pdf')">📄 PDF</button>
+    <button class="alt sm" onclick="window.print()">🖨️ Print</button>
+  </div>
+  <div id="bmsg" class="msg"></div>
+  <div id="bunm" class="noprint"></div>
+  <div class="scroll" id="bout"></div>
+</div>
+
 </div>
 
 <div id="libModal" class="noprint" onclick="if(event.target===this)libClose()">
@@ -1203,7 +1420,7 @@ async function api(url, body) {
 }
 function msg(id, ok, t) { const e = $(id); e.className = 'msg ' + (ok ? 'ok' : 'err'); e.innerHTML = t; e.style.display = t ? 'block' : 'none'; }
 function tab(n) {
-  [1,2].forEach(i => { $('p'+i).style.display = i === n ? '' : 'none'; $('t'+i).classList.toggle('on', i === n); });
+  [1,2,3].forEach(i => { $('p'+i).style.display = i === n ? '' : 'none'; $('t'+i).classList.toggle('on', i === n); });
   if (n === 2) loadNoEmail();
 }
 let MAGS = [];
@@ -1220,6 +1437,7 @@ async function init() {
   const d = await api('/api/admin/missing/magazines');
   MAGS = d.magazines || []; fillMags();
   if (d.range) { $('dfrom').value = d.range.from; $('dto').value = d.range.to; }   // ④ நூலகர் பதிவுக் காலம்
+  $('dfrom3').value = $('dfrom').value; $('dto3').value = $('dto').value;
 }
 function qs(mag, only) {
   const m = mag || $('mag').value;
@@ -1360,6 +1578,31 @@ async function saveEmail(i, enc) {
   const d = await api('/api/admin/missing/save-email', {name: decodeURIComponent(enc), email});
   if (!d.success) { msg('emsg', false, esc(d.message)); return; }
   await loadNoEmail(); msg('emsg', true, '✅ ' + esc(d.message));
+}
+function qs3() {
+  let q = 'from=' + $('dfrom3').value + '&to=' + $('dto3').value + '&lang=' + $('lang3').value;
+  if ($('mlang3').value) q += '&mlang=' + $('mlang3').value;
+  if ($('q3').value.trim()) q += '&q=' + encodeURIComponent($('q3').value.trim());
+  return q;
+}
+async function loadByLib() {
+  msg('bmsg', true, 'ஏற்றப்படுகிறது…');
+  const d = await api('/api/admin/missing/by-library?' + qs3());
+  if (!d.success) { msg('bmsg', false, esc(d.message)); $('bout').innerHTML = ''; return; }
+  msg('bmsg', true, d.from + ' முதல் ' + d.to + ' வரை — வராத இதழ் உள்ள நூலகங்கள்: ' + d.libraries.length + ' · மொத்தம் ' + d.entries + ' பதிவுகள்.');
+  $('bunm').innerHTML = (d.unmatched && d.unmatched.length)
+    ? '<div class="msg err" style="display:block;margin-top:8px">⚠️ Master / Alias-ல் பொருந்தாத இதழ்ப் பெயர்கள் இங்கே சேர்க்கப்படவில்லை: ' + d.unmatched.map(u => esc(u.name) + ' (' + u.count + ')').join(', ') + ' — ① தாவலில் "🔗 இணை" செய்யவும்.</div>' : '';
+  const en = $('lang3').value === 'en';
+  const H = en ? ['S.No.', 'Library Code', 'Library', 'Librarian', 'Phone', 'Address', 'Missing Issues (Dates)']
+               : ['வ.எண்.', 'நூலகக் குறியீடு', 'நூலகம்', 'நூலகர் பெயர்', 'தொலைபேசி எண்', 'முகவரி', 'வராத இதழ்கள் (தேதிகள்)'];
+  $('bout').innerHTML = '<table><thead><tr><th>' + H.map(esc).join('</th><th>') + '</th></tr></thead><tbody>' +
+    (d.libraries.map(x => '<tr><td>' + x.sno + '</td><td>' + esc(x.code) + '</td><td>' + esc(x.library) + '</td><td>' + esc(x.librarian) + '</td><td>' + esc(x.phone) +
+      '</td><td><button type="button" class="sm alt noprint" onclick="rowAddr(this)">🏠 ' + (en ? 'Show address' : 'முகவரி காட்டு') + '</button><div style="display:none;white-space:pre-line;margin-top:4px">' + esc(x.address) + '</div></td><td>' +
+      x.items.map(i => '<div><b>' + esc(i.magazine) + '</b>: ' + esc(i.dates.join(', ')) + '</div>').join('') + '</td></tr>').join('') ||
+      '<tr><td colspan="7" class="ok-c">' + (en ? 'No missing issues' : 'வராத இதழ்கள் இல்லை') + '</td></tr>') + '</tbody></table>';
+}
+function dlByLib(fmt) {
+  location.href = '/api/admin/missing/by-library-export?format=' + fmt + '&' + qs3();
 }
 init();
 </script></body></html>"""
