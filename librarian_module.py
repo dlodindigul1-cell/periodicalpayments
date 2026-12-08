@@ -394,14 +394,26 @@ def _library_week_payload(code, weeks_back, apply_range=False, include_received=
             sql = ("SELECT s.magazine, s.periodicity, s.expected_date, r.status FROM lib_schedule s " + join +
                    "WHERE s.code=%s AND s.expected_date < %s" + nd)
             params = [code, ws]
-            if rng:
-                sql += " AND s.expected_date >= %s AND s.expected_date <= %s"
-                params += [r_lo, r_hi]
-            elif weeks_back:
-                sql += " AND s.expected_date >= %s"
-                params.append(ws - timedelta(weeks=weeks_back))
-            if not include_received:   # நூலகர்: Received ஆனவை காட்டப்படாது; Admin: எல்லாம் (Received உட்பட) மாற்றலாம்
-                sql += " AND (r.code IS NULL OR r.status='Not received')"
+            if not include_received:
+                # நூலகர்: முந்தைய எந்தக் காலத்திலும் (மாதங்கள் கடந்தாலும்) "Not received" எனப் பதிவானவை எப்போதும் காட்டப்படும் — தாமதமாக வந்தால் Received குறிக்கலாம்.
+                # பதிவு செய்யாதவை மட்டும் பதிவுக் காலம் / வாரங்கள் வரம்புக்குள். Received ஆனவை காட்டப்படாது.
+                win = ""
+                wp = []
+                if rng:
+                    win = " AND s.expected_date >= %s AND s.expected_date <= %s"
+                    wp = [r_lo, r_hi]
+                elif weeks_back:
+                    win = " AND s.expected_date >= %s"
+                    wp = [ws - timedelta(weeks=weeks_back)]
+                sql += " AND (r.status='Not received' OR (r.code IS NULL" + win + "))"
+                params += wp
+            else:
+                if rng:
+                    sql += " AND s.expected_date >= %s AND s.expected_date <= %s"
+                    params += [r_lo, r_hi]
+                elif weeks_back:
+                    sql += " AND s.expected_date >= %s"
+                    params.append(ws - timedelta(weeks=weeks_back))
             sql += " ORDER BY s.expected_date, s.magazine"
             cur.execute(sql, params)
             earlier = cur.fetchall()
@@ -429,6 +441,16 @@ def _save_entries(code, entries, weeks_back, by):  # by="librarian" எனில
         win_lo, win_hi = rng[0], min(rng[1], today)
     else:
         win_lo, win_hi = (ws - timedelta(weeks=weeks_back) if weeks_back else None), we
+    nr_now = set()   # நூலகர்: முன்பு "Not received" எனப் பதிவானவை — பதிவுக் காலத்துக்கு வெளியே இருந்தாலும் தாமதமாக Received குறிக்க அனுமதி
+    if by != "admin":
+        _c = _get_conn()
+        try:
+            with _c.cursor() as _cur:
+                _cur.execute("SELECT magazine, expected_date FROM lib_receipts WHERE code=%s AND status='Not received' AND expected_date <= %s",
+                             (code, today))
+                nr_now = {(x["magazine"], x["expected_date"]) for x in _cur.fetchall()}
+        finally:
+            _c.close()
     clean = {}
     for e in entries:
         d = parse_iso(e.get("date"))
@@ -437,6 +459,9 @@ def _save_entries(code, entries, weeks_back, by):  # by="librarian" எனில
             pass
         elif not mag or st not in STATUSES:
             st = None
+        if mag and d and (mag, d) in nr_now and st in STATUSES:
+            clean[(mag, d)] = (code, mag, d, st, by)
+            continue
         if not mag or st is None or not d or d > win_hi or (win_lo and d < win_lo):
             msg = ("இந்த இதழ் தற்போதைய பதிவுக் காலத்துக்கு (%s – %s) வெளியே உள்ளது; பதிவு செய்ய முடியாது." %
                    (win_lo.strftime("%d.%m.%Y"), win_hi.strftime("%d.%m.%Y"))) if rng else \
@@ -2054,7 +2079,7 @@ function render(d){
   const s=el('div',{style:'margin-top:6px'});s.appendChild(el('span',{class:'chip'},ab(d.library.category)));s.appendChild(el('span',{class:'chip'},d.library.code||''));
   s.appendChild(el('span',{class:'chip'},d.range?('📅 பதிவுக் காலம்: '+d.range.from+' – '+d.range.to):('📅 இந்த வாரம்: '+d.weekStart+' – '+d.weekEnd)));h.appendChild(s);
   const early=d.earlierUnregistered.length+d.earlierNotReceived.length;
-  if(early&&!d.range)h.appendChild(el('div',{class:'muted',style:'margin-top:8px'},'முந்தைய வாரங்களின் இதழ்கள் அதிகபட்சம் '+d.carryWeeks+' வாரங்கள் வரை இங்கே தெரியும்.'));
+  if(early&&!d.range)h.appendChild(el('div',{class:'muted',style:'margin-top:8px'},'பதிவு செய்யாத இதழ்கள் அதிகபட்சம் '+d.carryWeeks+' வாரங்கள் வரை தெரியும்; "வராதவை" எனப் பதிவானவை எத்தனை மாதம் ஆனாலும் தெரியும்.'));
   ROWS=[];dirty.clear();list.innerHTML='';
   function addRows(parent,rows,k,early){
     let last='';
@@ -2074,7 +2099,7 @@ function render(d){
   }
   const openRows=d.rows.filter(r=>r.status!=='Received'),doneRows=d.rows.filter(r=>r.status==='Received');
   [['⚠️ கடந்த வாரங்களில் பதிவு செய்யாதவை','unreg',d.earlierUnregistered,'இவை இன்னும் பதிவு செய்யப்படவில்லை — Received / Not received தேர்ந்து சேமிக்கவும்.',true],
-   ['⏳ முந்தைய வாரங்களில் இன்னும் வராதவை','pend',d.earlierNotReceived,'முன்பு "Not received" எனக் குறித்தவை — இதழ் வந்திருந்தால் Received எனக் குறிக்கவும்; வராவிட்டால் அப்படியே விடவும்.',true],
+   ['⏳ முந்தைய வாரங்களில் இன்னும் வராதவை','pend',d.earlierNotReceived,'முன்பு "Not received" எனக் குறித்தவை (எந்த மாதமாயினும்) — தாமதமாக வந்திருந்தால் Received எனக் குறித்துச் சேமிக்கவும்; வராவிட்டால் அப்படியே விடவும்.',true],
    ['📅 இந்த வாரம் — இன்னும் பதிவாகாதவை / வராதவை ('+d.weekStart+' – '+d.weekEnd+')','this',openRows,'',false]].forEach(([title,k,rows,hint,early])=>{
     if(!rows.length)return;
     list.appendChild(el('div',{class:'sec '+k},title+' ('+rows.length+')'));
