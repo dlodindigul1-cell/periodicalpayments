@@ -365,12 +365,12 @@ def _not_discontinued(col):
             "lower(regexp_replace(btrim(" + col + "), '\\s+', ' ', 'g')))")
 
 
-def _library_week_payload(code, weeks_back, apply_range=False, include_received=False, hide_discontinued=False):
+def _library_week_payload(code, weeks_back, apply_range=False, include_received=False, hide_discontinued=False, range_override=None):
     """ஒரு நூலகத்துக்கு: இந்த வாரம் + முந்தைய வாரங்களில் (weeks_back வாரம் வரை; None = வரம்பின்றி)
     'இன்னும் வராதவை' (Not received) மற்றும் 'பதிவு செய்யாதவை'. நூலகர் திரையும் Admin பதிவுத் திரையும் இதையே பயன்படுத்தும்."""
     today = today_ist()
     ws, we = week_bounds(today)
-    rng = _get_range() if apply_range else None
+    rng = range_override or (_get_range() if apply_range else None)   # range_override: Admin ③ மட்டும் — நூலகருக்குத் தெரியாது
     if rng:
         r_lo, r_hi = rng[0], min(rng[1], today)     # எதிர்காலத் தேதிகள் எப்போதும் தடை
     join = ("LEFT JOIN lib_receipts r ON r.code=s.code AND r.magazine=s.magazine "
@@ -411,6 +411,7 @@ def _library_week_payload(code, weeks_back, apply_range=False, include_received=
         "success": True, "library": dict(lib),
         "weekStart": fmt_d(ws), "weekEnd": fmt_d(we), "today": today.isoformat(), "carryWeeks": 0 if rng else (weeks_back or 0),
         "range": {"from": r_lo.strftime("%d.%m.%Y"), "to": r_hi.strftime("%d.%m.%Y")} if rng else None,
+        "customRange": bool(range_override),
         "rows": [_row_json(r, ws) for r in this_rows],
         "earlierNotReceived": [_row_json(r, ws) for r in earlier if r["status"] == "Not received"],
         "earlierUnregistered": [_row_json(r, ws) for r in earlier if not r["status"]],
@@ -1746,7 +1747,18 @@ def api_admin_libraries():
 @admin_api
 def api_admin_mark_list():
     code = (request.args.get("code") or "").strip()
-    data = _library_week_payload(code, _weeks_arg(request.args.get("weeks")), apply_range=True, include_received=True)   # ④ பதிவுக் காலம் அமைத்திருந்தால் ③-லும் அதுவே
+    # Admin மட்டும்: தேதி முதல்/வரை கொடுத்தால் ④ நூலகர் பதிவுக் காலத்தை விட்டுவிட்டு இதையே பயன்படுத்தும் (நூலகர் திரை பாதிக்காது)
+    ca, cb = parse_iso(request.args.get("from")), parse_iso(request.args.get("to"))
+    override = None
+    if request.args.get("from") or request.args.get("to"):
+        if not ca or not cb:
+            return jsonify({"success": False, "message": "இரண்டு தேதிகளையும் (முதல் / வரை) தேர்ந்தெடுக்கவும்."}), 400
+        if ca > cb:
+            return jsonify({"success": False, "message": "\"தேதி முதல்\" என்பது \"தேதி வரை\"க்குப் பிந்தையதாக இருக்கக்கூடாது."}), 400
+        if ca > today_ist():
+            return jsonify({"success": False, "message": "எதிர்காலத் தேதிகளைத் தேர்ந்தெடுக்க முடியாது."}), 400
+        override = (ca, cb)
+    data = _library_week_payload(code, _weeks_arg(request.args.get("weeks")), apply_range=True, include_received=True, range_override=override)   # ④ பதிவுக் காலம் அமைத்திருந்தால் ③-லும் அதுவே (Admin தேதி கொடுத்தால் அதுவே)
     if data is None:
         return jsonify({"success": False, "message": "நூலகம் கண்டறியப்படவில்லை."}), 404
     return jsonify(data)
@@ -2261,12 +2273,15 @@ td{padding:8px 10px;border-bottom:1px solid #e3e8f4;vertical-align:top} tr.lib{c
 
 <div class="card" id="mcard">
   <h2>③ நூலகத்துக்காக Admin பதிவு (Received / Not received)</h2>
-  <p class="muted" style="margin:0 0 6px">ஒரு நூலகத்தைத் தேர்ந்தெடுத்து, நூலகருக்குப் பதிலாக நீங்களே பதிவு செய்யலாம். ④-இல் பதிவுக் காலம் அமைத்திருந்தால் அந்தத் தேதி வரம்பு இங்கும் காட்டப்படும்; அமைக்காவிட்டால் இந்த வாரம் + முந்தைய வாரங்கள். எதிர்காலத் தேதிகள் முடியாது. இங்கே பதிவானவை "Admin" எனக் குறிக்கப்படும்.</p>
+  <p class="muted" style="margin:0 0 6px">ஒரு நூலகத்தைத் தேர்ந்தெடுத்து, நூலகருக்குப் பதிலாக நீங்களே பதிவு செய்யலாம். ④-இல் பதிவுக் காலம் அமைத்திருந்தால் அந்தத் தேதி வரம்பு இங்கும் காட்டப்படும்; அமைக்காவிட்டால் இந்த வாரம் + முந்தைய வாரங்கள். எதிர்காலத் தேதிகள் முடியாது. இங்கே பதிவானவை "Admin" எனக் குறிக்கப்படும்.<br>🔒 <b>Admin தேதி முதல்/வரை</b> கொடுத்தால் (எ.கா. முந்தைய மாதம்) அந்த வரம்பு இந்தத் திரையில் Admin-க்கு மட்டுமே தெரியும்; நூலகர் திரை மாறாது. வராதவற்றை Received ஆகக் குறித்துச் சேமிக்கலாம்.</p>
   <div id="mrange" class="muted" style="margin:0 0 6px"></div>
   <div class="flt">
     <div><label>நூலக வகை</label><select id="mcat"><option value="">— தேர்ந்தெடுக்கவும் —</option></select></div>
     <div><label>நூலகத்தின் பெயர்</label><select id="mlib"><option value="">— நூலகம் —</option></select></div>
     <div><label>முந்தைய வாரங்கள்</label><select id="mweeks"><option value="4">4 வாரம்</option><option value="8">8 வாரம்</option><option value="13">13 வாரம்</option><option value="26">26 வாரம்</option><option value="0">எல்லாம்</option></select></div>
+    <div><label>🔒 Admin தேதி முதல்</label><input type="date" id="mfrom"></div>
+    <div><label>🔒 தேதி வரை</label><input type="date" id="mto"></div>
+    <div><button id="mclrdt" class="alt" type="button" title="Admin தேதி வரம்பை நீக்கு">✖ தேதி நீக்கு</button></div>
     <div><button id="mload">📋 இதழ்களைக் காட்டு</button></div>
   </div>
   <div id="mmsg" class="msg"></div>
@@ -2324,7 +2339,7 @@ async function loadOnline(){
 loadOnline();setInterval(()=>{if(!document.hidden)loadOnline()},30000);
 </script>
 <script>
-let MODE='received',OV=null,LIBS=[],MROWS=[],MCODE='';
+let MODE='received',OV=null,LIBS=[],MROWS=[],MCODE='',MCUSTOM=false;
 function ab(s){return String(s==null?'':s).replace(/முழுநேர கிளை நூலகம்/g,'மு.நே.நூ').replace(/மாவட்ட மைய நூலகம்/g,'மா.மை.நூ').replace(/ஊர்ப்புற நூலகம்/g,'ஊ.நூ').replace(/கிளை நூலகம்/g,'கி.நூ')}   /* பார்வைக்கு மட்டும் சுருக்கம் — PDF / Mail / Excel மாறாது */
 
 const $=id=>document.getElementById(id);
@@ -2451,7 +2466,8 @@ function renderMark(d){
   if(d.range)h.appendChild(el('span',{class:'chip'},'📅 பதிவுக் காலம்: '+d.range.from+' – '+d.range.to));
   $('mrange').textContent=d.range?('📅 ④-இல் அமைத்த நூலகர் பதிவுக் காலம் '+d.range.from+' முதல் '+d.range.to+' வரை இங்கு காட்டப்படுகிறது (‘முந்தைய வாரங்கள்’ தேர்வு இப்போது பொருந்தாது).'):'';
   $('mweeks').disabled=!!d.range;
-  $('mallrc').textContent=d.range?'பதிவுக் காலம் — எல்லாம் Received':'இந்த வாரம் — எல்லாம் Received';
+  if(d.customRange)$('mrange').textContent='🔒 Admin தேதி வரம்பு '+d.range.from+' – '+d.range.to+' (இது Admin-க்கு மட்டும் தெரியும்; நூலகர் திரை ④-இன் பதிவுக் காலத்தையே காட்டும்). வராதவற்றை Received ஆகக் குறித்து 💾 சேமி அழுத்தவும்.';
+  MCUSTOM=!!d.customRange;$('mallrc').textContent=d.customRange?'இந்த வரம்பில் வராதவை — எல்லாம் Received':(d.range?'பதிவுக் காலம் — எல்லாம் Received':'இந்த வாரம் — எல்லாம் Received');
   h.appendChild(el('span',{class:'chip'},ab(d.library.category)));h.appendChild(el('span',{class:'chip'},d.library.code||''));
   const box=$('mlist');box.innerHTML='';MROWS=[];
   [['⚠️ கடந்த வாரங்களில் பதிவு செய்யாதவை','unreg',d.earlierUnregistered],['⏳ முந்தைய வாரங்களில் இன்னும் வராதவை','pend',d.earlierNotReceived],['✅ முந்தைய Received பதிவுகள் (Admin மட்டும் மாற்றலாம் — தவறாகக் குறித்திருந்தால் Not received / ↺ நீக்கு)','done',d.earlierReceived||[]],[d.range?('📅 பதிவுக் காலம் ('+d.range.from+' – '+d.range.to+')'):('📅 இந்த வாரம் ('+d.weekStart+' – '+d.weekEnd+')'),'this',d.rows]].forEach(([t,k,rows])=>{
@@ -2469,12 +2485,14 @@ function renderMark(d){
   $('mbar').style.display=MROWS.length?'flex':'none';$('mclrw').style.display='block';mcount()}
 async function loadMark(){
   const code=$('mlib').value;if(!code){say('mmsg',false,'முதலில் நூலகத்தைத் தேர்ந்தெடுக்கவும்.');return}
-  MCODE=code;const d=await api('/api/admin/librarian/mark-list?code='+encodeURIComponent(code)+'&weeks='+$('mweeks').value);
+  MCODE=code;let q='&weeks='+$('mweeks').value;if($('mfrom').value||$('mto').value)q+='&from='+encodeURIComponent($('mfrom').value)+'&to='+encodeURIComponent($('mto').value);
+  const d=await api('/api/admin/librarian/mark-list?code='+encodeURIComponent(code)+q);
   if(!d.success){say('mmsg',false,d.message||'பிழை');return}
   renderMark(d)}
 $('mload').onclick=()=>{$('mmsg').className='msg';loadMark()};
 function openMark(code,cat){$('mcat').value=cat;fillLibs();$('mlib').value=code;$('mmsg').className='msg';loadMark().then(()=>$('mcard').scrollIntoView({behavior:'smooth'}))}
-$('mallrc').onclick=()=>{document.querySelectorAll('#mlist .opts input[value="Received"][data-sec="this"]').forEach(i=>i.checked=true);mcount()};
+$('mallrc').onclick=()=>{const secs=MCUSTOM?['this','pend','unreg']:['this'];secs.forEach(k=>document.querySelectorAll('#mlist .opts input[value="Received"][data-sec="'+k+'"]').forEach(i=>i.checked=true));mcount()};
+$('mclrdt').onclick=()=>{$('mfrom').value='';$('mto').value='';if($('mlib').value)loadMark()};
 $('mclr').onclick=()=>{
   $('cftxt').textContent='"'+(($('mlib').selectedOptions[0]||{}).textContent||MCODE)+'" நூலகத்தின் Received / Not received பதிவுகள் அனைத்தும் (எல்லா வாரங்களும்) நீக்கப்படும். இதைத் திரும்பப் பெற முடியாது.';
   $('cfov').style.display='flex'};
