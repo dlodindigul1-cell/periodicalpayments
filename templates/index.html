@@ -1290,6 +1290,18 @@
           <button id="sendEmailBtn" class="btn-primary" onclick="sendSelectedEmails()">✉️ மெயில் + PDF அனுப்பு</button>
         </div>
         <div id="emailStatus" class="status"></div>
+        <div id="emailSendResult"></div>
+      </div>
+      <div class="card" style="margin-top:14px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <h3 style="margin:0;font-size:15px;">📜 அனுப்பப்பட்ட மெயில்கள் (புதியவை முதலில்)</h3>
+          <button class="btn-secondary" type="button" onclick="loadSentMails()">🔄 புதுப்பி</button>
+        </div>
+        <div id="emailSentList" style="margin-top:10px;font-size:13px;color:var(--muted);">ஏற்றப்படுகிறது...</div>
+        <div style="margin-top:10px;padding:8px 10px;background:#eef4ff;border:1px solid #c9d9f5;border-radius:8px;font-size:12px;line-height:1.6;color:#1d3a73;">
+          ℹ️ <b>"அனுப்பப்பட்டது"</b> என்பது Brevo மெயிலை ஏற்றுக்கொண்டது என்பதே. பெறுநரிடம் சேர்ந்ததா (Delivered / Bounce) என்பதை
+          <b>app.brevo.com → Transactional → Logs</b>-ல் பெறுநர் மெயில் அல்லது இங்குள்ள <b>Message ID</b> கொண்டு தேடிப் பார்க்கலாம்.
+        </div>
       </div>
     </div>
 
@@ -4048,7 +4060,27 @@
           (warnCnt ? ' — ⚠️ ' + warnCnt + ' மெயிலில் எச்சரிக்கை உள்ளது' : ''));
       } catch(e) {
         setStatus('emailStatus', 'error', '❌ பிழை: ' + e.message);
-      }
+      } finally { loadSentMails(); }
+    }
+
+    // ─── அனுப்பப்பட்ட மெயில்கள் பட்டியல் (DB-யில் இருந்து) ───
+    async function loadSentMails() {
+      const box = document.getElementById('emailSentList');
+      if (!box) return;
+      try {
+        const q = QSel.csv('emailQuarterFilter');
+        const r = await fetch('/api/mail/sent?' + new URLSearchParams({ quarter: q || '' }));
+        const d = await r.json();
+        if (!d.success) { box.textContent = '❌ பட்டியலை ஏற்ற முடியவில்லை.'; return; }
+        if (!d.groups.length) { box.textContent = 'இதுவரை மெயில் எதுவும் அனுப்பப்படவில்லை.'; return; }
+        box.innerHTML = '<div class="data-table-wrap"><table class="data-table"><thead><tr>' +
+          '<th>அனுப்பிய நேரம்</th><th>இதழ் / Vendor</th><th>பெறுநர்</th><th class="num">தொகை (₹)</th><th>Brevo Message ID</th></tr></thead><tbody>' +
+          d.groups.map(g => '<tr><td>' + _ccEsc(g.sentAt || '—') + '</td>' +
+            '<td>✅ ' + _ccEsc(g.label) + '<div style="font-size:11px;color:var(--muted);">' + _ccEsc(g.quarter) + '</div></td>' +
+            '<td>' + _ccEsc(g.to || '—') + '</td><td class="num">₹ ' + _fmtAmt(g.total) + '</td>' +
+            '<td style="font-size:11px;word-break:break-all;">' + _ccEsc(g.messageId || (d.provider === 'brevo' ? '—' : 'SMTP')) + '</td></tr>').join('') +
+          '</tbody></table></div>';
+      } catch (e) { box.textContent = '❌ பட்டியலை ஏற்ற முடியவில்லை.'; }
     }
 
     async function sendSelectedEmails() {
@@ -4080,22 +4112,32 @@
         }
         let mailCount = 0, magCount = 0;
         const fails = [];
+        const okList = [], failList = [];
         for (let cb of checkedBoxes) {
           const rows = (cb.dataset.rows || '').split(',').map(x => parseInt(x)).filter(Boolean);
           if (!rows.length) continue;
           const result = await new Promise(res => {
             google.script.run.withSuccessHandler(res).withFailureHandler(e => res({ success: false, message: e.message })).sendPublisherEmailWithPDF({ rows });
           });
-          if (result && result.success) { mailCount++; magCount += (result.count || rows.length); }
-          else fails.push((result && result.message) || 'பிழை');
+          if (result && result.success) { mailCount++; magCount += (result.count || rows.length); okList.push(result); }
+          else { const msg = (result && result.message) || 'பிழை'; fails.push(msg); failList.push({ name: cb.dataset.name, message: msg }); }
+        }
+        // ── உறுதிப்படுத்தல் பலகை — ஒவ்வொரு மெயிலும் அனுப்பப்பட்டதா / இல்லையா (திரையில் நிலைத்திருக்கும்) ──
+        const rb = document.getElementById('emailSendResult');
+        if (rb) {
+          rb.innerHTML = '<div style="margin-top:12px;padding:12px 14px;border-radius:10px;border:1px solid ' + (fails.length ? '#f5b5ae' : '#b7dfc0') + ';background:' + (fails.length ? '#fdf3f2' : '#f1faf3') + ';font-size:13px;line-height:1.7;">' +
+            '<b>📋 மெயில் அனுப்பிய முடிவு: ✅ ' + mailCount + ' வெற்றி' + (fails.length ? ' · ❌ ' + fails.length + ' தோல்வி' : '') + '</b>' +
+            okList.map(r => '<div>✅ <b>' + _ccEsc(r.label || '') + '</b> → ' + _ccEsc(r.to || '') + ' · ' + _ccEsc(r.sentAt || '') +
+              (r.messageId ? '<br><span style="font-size:11px;color:var(--muted);">Brevo Message ID: ' + _ccEsc(r.messageId) + '</span>' : '') + '</div>').join('') +
+            failList.map(f => '<div style="color:#a12622;">❌ <b>' + _ccEsc(f.name) + '</b> — ' + _ccEsc(f.message) + '</div>').join('') +
+            '<div style="margin-top:6px;font-size:11.5px;color:var(--muted);">இந்த மெயில்கள் Brevo-வால் ஏற்கப்பட்டன. பெறுநரிடம் சேர்ந்ததை app.brevo.com → Transactional → Logs-ல் பார்க்கலாம்.</div></div>';
         }
         if (fails.length) {
           setStatus('emailStatus', 'error', '❌ ' + mailCount + ' மெயில்கள் அனுப்பப்பட்டன; ' + fails.length + ' தோல்வி — ' + fails.join(' | '));
-          loadEmailReadyPayments();
         } else {
           setStatus('emailStatus', 'success', '✅ ' + mailCount + ' மெயில்கள் (' + magCount + ' இதழ்கள்) வெற்றிகரமாக அனுப்பப்பட்டன!');
-          setTimeout(() => backToWelcome(), 2500);
         }
+        loadEmailReadyPayments();   // அனுப்பியவை பட்டியலில் இருந்து நீங்கி "அனுப்பப்பட்ட மெயில்கள்" பகுதியில் தோன்றும்
       } catch(e) {
         setStatus('emailStatus', 'error', '❌ பிழை: ' + e.message);
       } finally { hideLoading(btn); }

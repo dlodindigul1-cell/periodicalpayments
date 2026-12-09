@@ -17,7 +17,7 @@ import re
 import smtplib
 import urllib.error
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -106,6 +106,10 @@ def ensure_part_schema():
         with conn.cursor() as cur:
             cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS part INTEGER NOT NULL DEFAULT 1")
             cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS months TEXT")
+            # மெயில் அனுப்பிய விவரம் (திரையில் உறுதிப்படுத்தல் + Brevo Logs-ல் தேட)
+            cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS mail_sent_at TIMESTAMPTZ")
+            cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS mail_to TEXT")
+            cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS mail_message_id TEXT")
             # Quarter வாரி Periodicity (NULL = இதழ் Master-ன் பொது Periodicity)
             cur.execute("ALTER TABLE magazine_quarters ADD COLUMN IF NOT EXISTS periodicity TEXT")
             # படி 3: vouchers வரிசையும் எந்த Part-க்குரியது என்பதை அறிய (பழையவை எல்லாம் Part 1)
@@ -894,6 +898,13 @@ def normalize_csv_header(h):
 #       BREVO_API_KEY, MAIL_FROM (Brevo-ல் verify செய்த sender email), MAIL_FROM_NAME
 #     பதிவு: https://app.brevo.com (இலவசமாக ஒரு நாளைக்கு 300 மெயில்கள் அனுப்பலாம்).
 # --------------------------------------------------------------------------- #
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def fmt_ist(dt):
+    return dt.astimezone(IST).strftime("%d-%m-%Y %I:%M %p") if dt else ""
+
+
 def mail_provider():
     return os.environ.get("MAIL_PROVIDER", "smtp").strip().lower()
 
@@ -938,9 +949,9 @@ def send_email(to_addr, subject, html_body, attachment_bytes=None, attachment_na
     to_addr = to_list
     provider = mail_provider()
     if provider == "brevo":
-        _send_email_brevo(to_addr, subject, html_body, attachment_bytes, attachment_name)
-    else:
-        _send_email_smtp(to_addr, subject, html_body, attachment_bytes, attachment_name)
+        return _send_email_brevo(to_addr, subject, html_body, attachment_bytes, attachment_name)   # Brevo messageId
+    _send_email_smtp(to_addr, subject, html_body, attachment_bytes, attachment_name)
+    return None
 
 
 def _send_email_smtp(to_addr, subject, html_body, attachment_bytes=None, attachment_name=None):
@@ -1011,7 +1022,11 @@ def _send_email_brevo(to_addr, subject, html_body, attachment_bytes=None, attach
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            resp.read()
+            raw = resp.read().decode("utf-8", "ignore")
+        try:
+            return (json.loads(raw) or {}).get("messageId") or ""   # Brevo Logs-ல் தேட உதவும்
+        except ValueError:
+            return ""
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "ignore")
         raise RuntimeError(f"Brevo API பிழை ({e.code}): {body}") from e
@@ -5464,18 +5479,65 @@ Please find the PDF attached with the break-up for each magazine.<br><br>Thank y
                 attachment_name = f"{vendor} - {quarter}.pdf".replace("/", "-")
                 label = f"{vendor} ({len(members)} இதழ்கள்)"
 
-            send_email(email, subject, body, pdf_bytes, attachment_name)
+            message_id = send_email(email, subject, body, pdf_bytes, attachment_name) or ""
 
             pdf_url = f"/api/mail/pdf/{members[0]['id']}"
             cur.execute(
-                "UPDATE payments SET mail_sent=TRUE, pdf_url=%s, updated_at=now() WHERE id = ANY(%s)",
-                (pdf_url, [m["id"] for m in members]),
+                "UPDATE payments SET mail_sent=TRUE, pdf_url=%s, mail_sent_at=now(), mail_to=%s, mail_message_id=%s, "
+                "updated_at=now() WHERE id = ANY(%s) RETURNING mail_sent_at",
+                (pdf_url, email, message_id, [m["id"] for m in members]),
             )
+            sent_at = cur.fetchone()["mail_sent_at"]
             conn.commit()
-        return jsonify({"success": True, "count": len(members), "message": f"{label} → மெயில் + PDF அனுப்பப்பட்டது", "pdfUrl": pdf_url})
+        return jsonify({"success": True, "count": len(members),
+                        "message": f"{label} → மெயில் + PDF அனுப்பப்பட்டது", "pdfUrl": pdf_url,
+                        "label": label, "to": email, "subject": subject, "messageId": message_id,
+                        "provider": mail_provider(),
+                        "sentAt": fmt_ist(sent_at)})
     except Exception as e:  # noqa: BLE001
         conn.rollback()
         return jsonify({"success": False, "message": str(e)}), 500
+    finally:
+        conn.close()
+
+
+@app.route("/api/mail/sent")
+def api_mail_sent():
+    """அனுப்பப்பட்ட மெயில்கள் (ஒரே மெயில் = ஒரே pdf_url குழு) — புதியவை முதலில். quarter=a,b (விருப்பம்), limit (இயல்பு 50)."""
+    ql = _qlist(request.args.get("quarter", "").strip())
+    try:
+        limit = max(1, min(int(request.args.get("limit") or 50), 200))
+    except ValueError:
+        limit = 50
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            sql = ("SELECT p.id, p.magazine, p.part, p.months, p.quarter, p.voucher_no, p.paid_amt, p.pdf_url, "
+                   "p.mail_sent_at, p.mail_to, p.mail_message_id, m.email_id, m.vendor_name, m.payee_name "
+                   "FROM payments p LEFT JOIN magazines m ON m.name = p.magazine WHERE p.mail_sent = TRUE")
+            params = []
+            if ql:
+                sql += " AND p.quarter = ANY(%s)"
+                params.append(ql)
+            cur.execute(sql, tuple(params))
+            rows = lang_rows(cur, cur.fetchall())
+        groups = {}
+        for r in rows:
+            key = r["pdf_url"] or f"row-{r['id']}"
+            g = groups.get(key)
+            if g is None:
+                g = groups[key] = {"quarter": r["quarter"] or "", "to": (r["mail_to"] or r["email_id"] or "").strip(),
+                                   "sentAtRaw": r["mail_sent_at"], "messageId": r["mail_message_id"] or "",
+                                   "vendor": vendor_display_name(r["vendor_name"], r["payee_name"], r["magazine"]),
+                                   "items": [], "total": 0.0}
+            g["items"].append({"voucherNo": r["voucher_no"] or "", "magazine": row_label(r)})
+            g["total"] += float(r["paid_amt"] or 0)
+        out = sorted(groups.values(), key=lambda g: (g["sentAtRaw"] is None, -(g["sentAtRaw"].timestamp() if g["sentAtRaw"] else 0)))[:limit]
+        for g in out:
+            g["sentAt"] = fmt_ist(g.pop("sentAtRaw"))
+            g["items"].sort(key=lambda it: voucher_sort_key(it["voucherNo"]))
+            g["label"] = g["items"][0]["magazine"] if len(g["items"]) == 1 else f"{g['vendor']} ({len(g['items'])} இதழ்கள்)"
+        return jsonify({"success": True, "groups": out, "provider": mail_provider()})
     finally:
         conn.close()
 
