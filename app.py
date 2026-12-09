@@ -4409,6 +4409,34 @@ def api_vouchers_by_set():
         conn.close()
 
 
+@app.route("/api/payments/set-count")
+def api_payment_set_count():
+    """தொகை வழங்கும் படிவம்: தேர்ந்த Quarter + Bill Set No-ல் ஏற்கனவே எத்தனை பட்டியல்கள் (இதழ்/Part) உள்ளன.
+    தற்போது பதிவு செய்யும் இதழ்/Part (magazine, part) ஏற்கனவே அந்த Set-ல் இருந்தால் அதை எண்ணாது."""
+    quarter = request.args.get("quarter", "").strip()
+    set_no = request.args.get("setNo", "").strip()
+    magazine = request.args.get("magazine", "").strip()
+    try:
+        part = int(request.args.get("part") or 1)
+    except ValueError:
+        part = 1
+    if not quarter or not set_no:
+        return jsonify({"success": True, "count": 0, "max": VOUCHER_MAX_ROWS})
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            sql = "SELECT COUNT(*) AS n FROM payments WHERE quarter=%s AND TRIM(COALESCE(bill_set_no,''))=%s"
+            params = [quarter, set_no]
+            if magazine:
+                sql += " AND NOT (magazine=%s AND part=%s)"
+                params += [magazine, part]
+            cur.execute(sql, tuple(params))
+            n = int(cur.fetchone()["n"])
+        return jsonify({"success": True, "count": n, "max": VOUCHER_MAX_ROWS})
+    finally:
+        conn.close()
+
+
 @app.route("/api/vouchers/next-suggestion")
 def api_voucher_next_suggestion():
     """வவுச்சர் உருவாக்கு: தேர்ந்த Quarter-ன் நிதியாண்டில் (எ.கா. 2026-2027-Q1..Q4) இதுவரை பதிவான

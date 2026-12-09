@@ -1104,9 +1104,10 @@
         <div class="field-row">
           <div class="field">
             <label>7. பில் செட் நம்பர் <span class="req">*</span></label>
-            <select id="billSetNo">
+            <select id="billSetNo" onchange="checkBillSetFull()">
               <option value="">-- தேர்ந்தெடுக்கவும் --</option>
             </select>
+            <div id="billSetWarn" style="display:none;margin-top:6px;padding:8px 10px;background:#fdecea;border:1px solid #f5b5ae;border-radius:8px;color:#a12622;font-size:12.5px;line-height:1.5;"></div>
           </div>
           <div class="field">
             <label>8. குறிப்பு (Remarks)</label>
@@ -2094,6 +2095,31 @@
         el.addEventListener('wheel', () => el.blur(), { passive: true });
       });
     });
+
+    // ─── Bill Set நிரம்பிவிட்டதா? (ஒரு Set-க்கு அதிகபட்சம் 10 பட்டியல்கள் — Payment Voucher வரம்பு) ───
+    async function checkBillSetFull() {
+      const w = document.getElementById('billSetWarn');
+      const set = document.getElementById('billSetNo').value;
+      const quarter = document.getElementById('quarterSelect').value;
+      if (!w) return { full: false };
+      if (!set || !quarter) { w.style.display = 'none'; return { full: false }; }
+      try {
+        const r = await fetch('/api/payments/set-count?' + new URLSearchParams({
+          quarter, setNo: set, magazine: document.getElementById('magazineSelect').value || '',
+          part: (typeof currentPart !== 'undefined' && currentPart) ? currentPart : 1 }));
+        const d = await r.json();
+        if (!d.success) { w.style.display = 'none'; return { full: false }; }
+        if (document.getElementById('billSetNo').value !== set) return { full: false };   // இடையில் Set மாறியிருந்தால்
+        if (d.count >= d.max) {
+          w.innerHTML = '⚠️ <b>Set ' + set + '</b>-ல் (' + quarter + ') ஏற்கனவே <b>' + d.count + '</b> பட்டியல்கள் உள்ளன. ' +
+            'ஒரு Payment Voucher-ல் அதிகபட்சம் ' + d.max + ' மட்டுமே இடம்பெறும் — இதையும் சேர்த்தால் Voucher PDF வராது. வேறு Set தேர்ந்தெடுக்கவும்.';
+          w.style.display = 'block';
+          return { full: true, count: d.count, max: d.max };
+        }
+        w.style.display = 'none';
+        return { full: false, count: d.count, max: d.max };
+      } catch (e) { w.style.display = 'none'; return { full: false }; }
+    }
 
     // ─── Status helper ───
     function setStatus(id, type, msg) {
@@ -3528,6 +3554,7 @@
         // ── ஏற்கனவே பதிவு செய்த பில் செட் நம்பரை dropdown-ல் காட்டு (மாற்ற வசதி) ──
         const billSetSel = document.getElementById('billSetNo');
         billSetSel.value = paymentData.billSetNo || '';
+        if (typeof checkBillSetFull === 'function') checkBillSetFull();
 
         if (paymentData.paymentDate || (!multiPart && isPaid)) {
           const displayDate = paymentData.paymentDate || paidDate || '—';
@@ -3684,6 +3711,12 @@
         hideLoading(btn); return;
       }
 
+      // ⚠️ தேர்ந்த Set-ல் ஏற்கனவே 10 பட்டியல்கள் இருந்தால் உறுதிப்படுத்தல்
+      const _setChk = await checkBillSetFull();
+      if (_setChk.full && !confirm('Set ' + _chkSet + '-ல் ஏற்கனவே ' + _setChk.count + ' பட்டியல்கள் உள்ளன (அதிகபட்சம் ' + _setChk.max + ').\nஇதையும் அதே Set-ல் சேர்த்தால் Payment Voucher PDF உருவாக்க முடியாது.\n\nஅப்படியும் தொடரவா?')) {
+        hideLoading(btn); setStatus('paymentStatus', 'error', '❌ Set ' + _chkSet + ' நிரம்பியுள்ளது — வேறு Set தேர்ந்தெடுக்கவும்.'); return;
+      }
+
       // ✅ BUG FIX: netPayable JS-லேயே கணக்கிட்டு அனுப்பு
       const nonSupply = parseFloat(document.getElementById('nonSupplyInput').value) || 0;
       const issuePrice = currentMagazineData.issuePrice || 0;
@@ -3719,6 +3752,7 @@
           document.getElementById('paymentDate').value = '';
           document.getElementById('remarks').value = '';
           document.getElementById('billSetNo').value = '';
+          { const _bw = document.getElementById('billSetWarn'); if (_bw) _bw.style.display = 'none'; }
           currentMagazineData = {};
           renderPartPanel(false); currentPartsInfo = null; currentPart = 1;
           // இதழ் பட்டியலைப் புதுப்பி (சேமித்த இதழ் 'வழங்கப்பட்டவை' பிரிவுக்குச் செல்லும்)
