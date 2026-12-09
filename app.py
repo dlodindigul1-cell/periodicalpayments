@@ -4702,71 +4702,83 @@ TAMIL_FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stat
 
 def build_payment_advice_pdf(d):
     """Payment Advice PDF — fpdf2 + uharfbuzz (தமிழ் எழுத்துகள் சரியாக shaping ஆக).
-    Letter landscape; அட்டவணை பக்க அகலம் முழுவதும்; பல பக்கம் ஆனால் header மீண்டும் வரும்."""
+    A4 landscape; எப்போதும் ஒரே பக்கத்துக்குள் — எழுத்தளவை 10 -> 7 வரை படிப்படியாகக் குறைத்து,
+    ஒவ்வொரு வரிசையும் ஒரே வரியில் அடங்கும்படியும் மொத்தம் 1 பக்கம் வரும்படியும் முதலில் பொருந்தும் அளவைத் தேர்ந்தெடுக்கும்."""
     from fpdf import FPDF
     from fpdf.fonts import FontFace
 
     quarter_display = d.get("quarterText") or (d["quarter"] or "").replace("-Q", " Q")
     total_in_words = amount_to_english_words(d["totalNet"])
 
-    pdf = FPDF(orientation="L", unit="mm", format="Letter")
-    pdf.set_margins(12, 14, 15)
-    pdf.set_auto_page_break(auto=True, margin=15)
-    pdf.add_font("Tamil", "", TAMIL_FONT_PATH)
-    pdf.set_text_shaping(True)
-    pdf.add_page()
+    # பக்க அகலம் = 297 - 12 - 12 = 273 mm  (வ.எண். குறுகியது; பட்டியல் எண் அகலமானது)
+    widths = (18, 22, 63, 28, 40, 27, 25, 21, 29)
+    heads = ["வ.எண்.", "வவுச்சர் எண்", "இதழ் பெயர்", "TNPFTS CODE", "பட்டியல் எண்",
+             "பட்டியல் நாள்", "கோரப்பட்ட தொகை", "பிடித்தம்", "நிகரத் தொகை"]
+    body = []
+    for i, r in enumerate(d["rows"], start=1):
+        body.append([str(i), str(r["voucherNo"]), str(r["magazine"]), str(r["tnpftsCode"] or "—"),
+                     str(r["invoiceNo"] or "—"), str(r["invoiceDate"] or "—"),
+                     f"{r['requestedAmt']:.2f}", f"{r['deduction']:.2f}", f"{r['netPayable']:.2f}"])
 
-    pdf.set_font("Tamil", size=17)
-    pdf.cell(0, 9, "திண்டுக்கல் மாவட்ட நூலக ஆணைக்குழு", align="C", new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font("Tamil", size=12)
-    pdf.cell(
-        0, 8,
-        f"{quarter_display} தொகை வழங்கல் — Set {d['setNo']}  |  மொத்தப் பட்டியல்கள்: {d['totalRows']}",
-        align="C", new_x="LMARGIN", new_y="NEXT",
-    )
-    pdf.ln(3)
-
-    # பக்க அகலம் = 279.4 - 12 - 15 = 252.4 mm
-    widths = (20, 22, 54, 28, 28, 27, 24, 24, 25.4)
-    pdf.set_font("Tamil", size=10)
-    head_style = FontFace(color=(255, 255, 255), fill_color=(15, 35, 71))
-    with pdf.table(
-        col_widths=widths,
-        text_align=("CENTER", "CENTER", "LEFT", "CENTER", "CENTER", "CENTER", "RIGHT", "RIGHT", "RIGHT"),
-        headings_style=head_style,
-        line_height=7,
-        padding=1.2,
-        borders_layout="ALL",
-    ) as table:
-        h = table.row()
-        for t in ["வ.எண்.", "வவுச்சர் எண்", "இதழ் பெயர்", "TNPFTS CODE", "பட்டியல் எண்",
-                  "பட்டியல் நாள்", "கோரப்பட்ட தொகை", "பிடித்தம்", "நிகரத் தொகை"]:
-            h.cell(t, align="C")
-        for i, r in enumerate(d["rows"], start=1):
-            row = table.row()
-            row.cell(str(i))
-            row.cell(str(r["voucherNo"]))
-            row.cell(str(r["magazine"]))
-            row.cell(str(r["tnpftsCode"] or "—"))
-            row.cell(str(r["invoiceNo"] or "—"))
-            row.cell(str(r["invoiceDate"] or "—"))
-            row.cell(f"{r['requestedAmt']:.2f}")
-            row.cell(f"{r['deduction']:.2f}")
-            row.cell(f"{r['netPayable']:.2f}")
-        tot = table.row()
-        tot.cell("மொத்த நிகரத் தொகை :", colspan=8, align="R",
-                 style=FontFace(fill_color=(232, 237, 245)))
-        tot.cell(f"Rs. {d['totalNet']:.2f}", align="R", style=FontFace(fill_color=(232, 237, 245)))
-        wr = table.row()
-        wr.cell(f"Rupees in Words : {total_in_words}", colspan=9, align="L",
-                style=FontFace(fill_color=(247, 249, 252)))
-
-    pdf.ln(14)
-    if pdf.get_y() > 175:
+    def render(size, lh, pad, fits_check):
+        pdf = FPDF(orientation="L", unit="mm", format="A4")
+        pdf.set_margins(12, 10, 12)
+        pdf.set_auto_page_break(auto=True, margin=8)
+        pdf.add_font("Tamil", "", TAMIL_FONT_PATH)
+        pdf.set_text_shaping(True)
         pdf.add_page()
-    pdf.set_font("Tamil", size=11)
-    pdf.cell(0, 6, "மாவட்ட நூலக அலுவலர்", align="R", new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 6, "திண்டுக்கல்", align="R", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Tamil", size=16)
+        pdf.cell(0, 8, "திண்டுக்கல் மாவட்ட நூலக ஆணைக்குழு", align="C", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Tamil", size=11.5)
+        pdf.cell(0, 7, f"{quarter_display} தொகை வழங்கல் — Set {d['setNo']}  |  மொத்தப் பட்டியல்கள்: {d['totalRows']}",
+                 align="C", new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(2)
+        pdf.set_font("Tamil", size=size)
+        if fits_check:   # ஒவ்வொரு உள்ளடக்கக் கலமும் ஒரே வரியில் அடங்குகிறதா?
+            for row in body:
+                for w, t in zip(widths, row):
+                    if pdf.get_string_width(t) > w - 2 * pad - 0.5:
+                        return None, 99
+        head_style = FontFace(color=(255, 255, 255), fill_color=(15, 35, 71))
+        with pdf.table(
+            col_widths=widths,
+            text_align=("CENTER", "CENTER", "LEFT", "CENTER", "CENTER", "CENTER", "RIGHT", "RIGHT", "RIGHT"),
+            headings_style=head_style, line_height=lh, padding=pad, borders_layout="ALL",
+        ) as table:
+            h = table.row()
+            for t in heads:
+                h.cell(t, align="C")
+            for row in body:
+                tr = table.row()
+                for t in row:
+                    tr.cell(t)
+            tot = table.row()
+            tot.cell("மொத்த நிகரத் தொகை :", colspan=8, align="R", style=FontFace(fill_color=(232, 237, 245)))
+            tot.cell(f"Rs. {d['totalNet']:.2f}", align="R", style=FontFace(fill_color=(232, 237, 245)))
+            wr = table.row()
+            wr.cell(f"Rupees in Words : {total_in_words}", colspan=9, align="L",
+                    style=FontFace(fill_color=(247, 249, 252)))
+        pdf.ln(6)
+        pdf.set_font("Tamil", size=min(size + 1, 11))
+        # கையொப்பம் — பக்கத்தின் கீழ் எல்லை தாண்டினால் இந்த முயற்சி தோல்வி (அடுத்த சிறிய அளவு)
+        if pdf.get_y() + 12 > pdf.h - 8:
+            pdf.add_page()
+        pdf.cell(0, 6, "மாவட்ட நூலக அலுவலர்", align="R", new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(0, 6, "திண்டுக்கல்", align="R", new_x="LMARGIN", new_y="NEXT")
+        return pdf, pdf.page
+
+    attempts = [(10, 7, 1.2), (9.5, 6.6, 1.1), (9, 6.2, 1.0), (8.5, 5.8, 0.9), (8, 5.4, 0.8), (7.5, 5.0, 0.7), (7, 4.6, 0.6)]
+    # 1) ஒரு வரி + ஒரு பக்கம் இரண்டும் பொருந்தும் முதல் அளவு
+    for size, lh, pad in attempts:
+        pdf, pages = render(size, lh, pad, True)
+        if pdf is not None and pages == 1:
+            return bytes(pdf.output())
+    # 2) கடைசி வழி: சிறிய எழுத்து, வரிமடிப்பு அனுமதி; அப்போதும் 1 பக்கம் வரும் அளவு
+    for size, lh, pad in attempts[::-1]:
+        pdf, pages = render(size, lh, pad, False)
+        if pages == 1:
+            return bytes(pdf.output())
+    pdf, _ = render(*attempts[-1], False)
     return bytes(pdf.output())
 
 
