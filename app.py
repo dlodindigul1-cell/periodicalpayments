@@ -4409,6 +4409,46 @@ def api_vouchers_by_set():
         conn.close()
 
 
+@app.route("/api/vouchers/next-suggestion")
+def api_voucher_next_suggestion():
+    """வவுச்சர் உருவாக்கு: தேர்ந்த Quarter-ன் நிதியாண்டில் (எ.கா. 2026-2027-Q1..Q4) இதுவரை பதிவான
+    அதிகபட்ச Voucher No-வைக் கண்டு, அடுத்த எண்ணைப் பரிந்துரைக்கும் (முதல் வரிக்கான card-க்கு).
+    எண் = Voucher No-வில் முதலில் வரும் இலக்கத் தொகுதி (எ.கா. '123', '123A', 'V-123' -> 123)."""
+    ql = _qlist(request.args.get("quarter", "").strip())
+    fy = ""
+    for q in ql:
+        m = re.match(r"^(\d{4}-\d{4})-Q[1-4]$", (q or "").strip())
+        if m:
+            fy = m.group(1)
+            break
+    if not fy:
+        return jsonify({"success": True, "found": False, "fy": ""})
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT voucher_no, bill_set_no, quarter FROM payments "
+                "WHERE quarter LIKE %s AND voucher_no IS NOT NULL AND btrim(voucher_no) <> ''",
+                (fy + "-Q%",),
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    best = None   # (எண், voucher_no உரை, set, quarter)
+    for r in rows:
+        v = (r["voucher_no"] or "").strip()
+        m = re.search(r"\d+", v)
+        if not m:
+            continue
+        n = int(m.group(0))
+        if best is None or n > best[0]:
+            best = (n, v, r["bill_set_no"], r["quarter"])
+    if best is None:
+        return jsonify({"success": True, "found": False, "fy": fy})
+    return jsonify({"success": True, "found": True, "fy": fy, "maxNo": best[0], "maxText": best[1],
+                    "setNo": best[2] or "", "quarter": best[3] or "", "next": best[0] + 1})
+
+
 @app.route("/api/vouchers/save-numbers", methods=["POST"])
 def api_save_voucher_numbers():
     updates = request.get_json(force=True) or []
