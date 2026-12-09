@@ -4961,7 +4961,27 @@ def build_payment_voucher_pdf(d, file_no=None, doc_date=None):
         style = ("B" if bold else "") + ("I" if italic else "")
         return latin, style
 
+    _LAT_MAP = {"\u2013": "-", "\u2014": "-", "\u2012": "-", "\u2212": "-", "\u2018": "'", "\u2019": "'",
+                "\u201c": '"', "\u201d": '"', "\u2026": "...", "\u20b9": "Rs.", "\u00a0": " ", "\u2022": "*"}
+
+    def _safe_text(text):
+        """Times / Helvetica (core font) Latin-1 மட்டுமே ஏற்கும்; – — ' " போன்றவற்றை மாற்றி,
+        மற்றவற்றை '?' ஆக்கி PDF உருவாக்கம் உடையாமல் காக்கும். தமிழ் எழுத்துகள் மாறாது."""
+        out = []
+        for ch in text:
+            if _is_tamil_char(ch):
+                out.append(ch)
+                continue
+            ch = _LAT_MAP.get(ch, ch)
+            try:
+                ch.encode("latin-1")
+            except UnicodeEncodeError:
+                ch = "?"
+            out.append(ch)
+        return "".join(out)
+
     def split_runs(text):
+        text = _safe_text(text)
         runs, cur, cur_t = [], "", None
         for ch in text:
             t = _is_tamil_char(ch)
