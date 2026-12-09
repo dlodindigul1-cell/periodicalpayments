@@ -4710,8 +4710,8 @@ def build_payment_advice_pdf(d):
     quarter_display = d.get("quarterText") or (d["quarter"] or "").replace("-Q", " Q")
     total_in_words = amount_to_english_words(d["totalNet"])
 
-    # பக்க அகலம் = 297 - 12 - 12 = 273 mm  (வ.எண். குறுகியது; பட்டியல் எண் அகலமானது)
-    widths = (18, 22, 63, 28, 40, 27, 25, 21, 29)
+    # பக்க அகலம் = 297 - 26 - 26 = 245 mm. அச்சுப்பொறிகள் இடப்புறம் தள்ளி அச்சிடும்/வலப்புறம் வெட்டும் என்பதால் இரு பக்கமும் 26 mm பாதுகாப்பு ஓரம்.
+    widths = (17, 20, 56, 25, 36, 24, 22, 19, 26)
     heads = ["வ.எண்.", "வவுச்சர் எண்", "இதழ் பெயர்", "TNPFTS CODE", "பட்டியல் எண்",
              "பட்டியல் நாள்", "கோரப்பட்ட தொகை", "பிடித்தம்", "நிகரத் தொகை"]
     body = []
@@ -4722,7 +4722,7 @@ def build_payment_advice_pdf(d):
 
     def render(size, lh, pad, fits_check):
         pdf = FPDF(orientation="L", unit="mm", format="A4")
-        pdf.set_margins(12, 10, 12)
+        pdf.set_margins(26, 10, 26)
         pdf.set_auto_page_break(auto=True, margin=8)
         pdf.add_font("Tamil", "", TAMIL_FONT_PATH)
         pdf.set_text_shaping(True)
