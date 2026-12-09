@@ -1367,7 +1367,7 @@ def api_admin_pending_summary():
        ஆகவே பதிவு செய்தவை + பதிவு செய்யாதவை = அனுமதிக்கப்பட்ட இதழ்கள்."""
     dfrom, dto_cap, dto_raw = _pend_range()
     cat = (request.args.get("category") or "").strip()
-    rng_w, rng_p = [], []
+    rng_w, rng_p = [_not_discontinued("s.magazine")], []   # நிறுத்தப்பட்ட இதழ்கள் விலக்கு
     if dfrom:
         rng_w.append("s.expected_date >= %s"); rng_p.append(dfrom)
     if dto_raw:
@@ -1405,7 +1405,7 @@ def api_admin_pending_detail():
     """ஒரு நூலகம்: இதழ் வாரியாகப் பதிவு செய்யாத தேதிகள்."""
     code = (request.args.get("code") or "").strip()
     dfrom, dto_cap, _raw = _pend_range()
-    where, params = ["s.code = %s", "r.code IS NULL", "s.expected_date <= %s"], [code, dto_cap]
+    where, params = ["s.code = %s", "r.code IS NULL", "s.expected_date <= %s", _not_discontinued("s.magazine")], [code, dto_cap]
     if dfrom:
         where.append("s.expected_date >= %s"); params.append(dfrom)
     conn = _get_conn()
@@ -1443,7 +1443,7 @@ def _pending_groups_data():
     dfrom, dto_cap, _raw = _pend_range()
     cat = (request.args.get("category") or "").strip()
     codes = [c.strip() for c in (request.args.get("codes") or "").split(",") if c.strip()]
-    where, params = ["r.code IS NULL", "s.expected_date <= %s"], [dto_cap]
+    where, params = ["r.code IS NULL", "s.expected_date <= %s", _not_discontinued("s.magazine")], [dto_cap]
     if dfrom:
         where.append("s.expected_date >= %s"); params.append(dfrom)
     if cat:
@@ -1783,7 +1783,7 @@ def api_admin_mark_list():
         if ca > today_ist():
             return jsonify({"success": False, "message": "எதிர்காலத் தேதிகளைத் தேர்ந்தெடுக்க முடியாது."}), 400
         override = (ca, cb)
-    data = _library_week_payload(code, _weeks_arg(request.args.get("weeks")), apply_range=True, include_received=True, range_override=override)   # ④ பதிவுக் காலம் அமைத்திருந்தால் ③-லும் அதுவே (Admin தேதி கொடுத்தால் அதுவே)
+    data = _library_week_payload(code, _weeks_arg(request.args.get("weeks")), apply_range=True, include_received=True, hide_discontinued=True, range_override=override)   # ④ பதிவுக் காலம் அமைத்திருந்தால் ③-லும் அதுவே (Admin தேதி கொடுத்தால் அதுவே)
     if data is None:
         return jsonify({"success": False, "message": "நூலகம் கண்டறியப்படவில்லை."}), 404
     return jsonify(data)
