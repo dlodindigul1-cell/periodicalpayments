@@ -4320,6 +4320,15 @@
           wrap.style.display = 'block';
           clearStatus('voucherCreateStatus'); return;
         }
+        // முதல் வரிக்கான பரிந்துரை: இந்த நிதியாண்டில் இதுவரை அதிகபட்ச Voucher No -> அடுத்த எண்
+        let sugg = null;
+        if (!rows[0].voucherNo) {
+          try {
+            const sr = await fetch('/api/vouchers/next-suggestion?quarter=' + encodeURIComponent(quarter || ''));
+            const sd = await sr.json();
+            if (sd && sd.success && sd.found) sugg = sd;
+          } catch (e) { /* பரிந்துரை கிடைக்காவிட்டாலும் பட்டியல் தொடரும் */ }
+        }
         let lastGroup = '';
         rows.forEach((r, idx) => {
           const tr = document.createElement('tr');
@@ -4338,7 +4347,16 @@
             '<td class="ctr">' + r.quarter + '</td>' +
             '<td class="num">₹ ' + (r.amountPaid || 0).toLocaleString('en-IN', {minimumFractionDigits:2}) + '</td>' +
             '<td><input type="text" class="voucherInput" data-row="' + r.row + '" value="' +
-              (r.voucherNo || '') + '" placeholder="Voucher No உள்ளிடவும்" style="width:100%;"></td>';
+              (r.voucherNo || '') + '" placeholder="Voucher No உள்ளிடவும்" style="width:100%;">' +
+            ((idx === 0 && sugg) ? (
+              '<div id="voucherSuggestCard" data-next="' + sugg.next + '" style="margin-top:6px;padding:8px 10px;background:#fff8e1;border:1px solid #f0d58a;border-radius:8px;font-size:12.5px;color:#7a5b00;line-height:1.6;">' +
+              '💡 ' + _pe(sugg.fy) + ' நிதியாண்டில் இதுவரை கடைசி Voucher No: <b>' + _pe(sugg.maxText) + '</b>' +
+              (sugg.setNo ? ' (Set ' + _pe(sugg.setNo) + ')' : '') + '<br>' +
+              '<b>' + sugg.next + '</b> முதல் அடுத்தடுத்த எண்களை எல்லா வரிகளிலும் நிரப்பலாமா? ' +
+              '<button type="button" class="btn-primary" style="padding:2px 12px;font-size:12px;margin-left:6px;" onclick="voucherSuggestYes()">ஆம்</button>' +
+              '<button type="button" class="btn-secondary" style="padding:2px 12px;font-size:12px;margin-left:4px;" onclick="voucherSuggestNo()">இல்லை</button>' +
+              '</div>') : '') +
+            '</td>';
           tbody.appendChild(tr);
         });
         wrap.style.display = 'block';
@@ -4347,6 +4365,41 @@
         setStatus('voucherCreateStatus', 'error', '❌ பிழை: ' + e.message);
       }
     }
+
+    // Voucher No-களை start முதல் அடுத்தடுத்து எல்லா வரிகளிலும் நிரப்பு (ஒரு Set-ல் அதிகபட்சம் 10 இதழ்கள்)
+    function fillVoucherSequence(start) {
+      const inputs = Array.from(document.querySelectorAll('#voucherMagTableBody .voucherInput'));
+      if (!inputs.length) return;
+      if (inputs.some((i, k) => k > 0 && i.value.trim()) &&
+          !confirm('சில வரிகளில் ஏற்கனவே Voucher No உள்ளது. அவற்றை மாற்றி ' + start + ' முதல் அடுத்தடுத்த எண்களை நிரப்பலாமா?')) return;
+      inputs.forEach((inp, k) => { inp.value = String(start + k); });
+      const card = document.getElementById('voucherSuggestCard');
+      if (card) card.innerHTML = '✅ ' + start + ' முதல் ' + (start + inputs.length - 1) + ' வரை நிரப்பப்பட்டது. சரிபார்த்து <b>💾 Voucher Numbers சேமி</b> அழுத்தவும்.';
+    }
+    // "ஆம்" — பரிந்துரைத்த எண்ணிலிருந்து
+    function voucherSuggestYes() {
+      const card = document.getElementById('voucherSuggestCard');
+      const n = parseInt(card && card.dataset.next, 10);
+      if (n) fillVoucherSequence(n);
+    }
+    // "இல்லை" — வேறு தொடக்க எண் கேட்டு அதிலிருந்து நிரப்பு
+    function voucherSuggestNo() {
+      const card = document.getElementById('voucherSuggestCard');
+      if (!card) return;
+      card.innerHTML = 'ஆரம்ப Voucher No உள்ளிடவும்: ' +
+        '<input type="number" id="voucherStartInput" min="1" step="1" style="width:110px;padding:3px 6px;margin:0 6px;" ' +
+        'onkeydown="if(event.key===\'Enter\'){voucherSuggestStart();}"> ' +
+        '<button type="button" class="btn-primary" style="padding:2px 12px;font-size:12px;" onclick="voucherSuggestStart()">நிரப்பு</button> ' +
+        '<button type="button" class="btn-secondary" style="padding:2px 12px;font-size:12px;margin-left:4px;" onclick="voucherSuggestCancel()">ரத்து</button>' +
+        '<br><span style="font-size:11.5px;">இந்த எண் முதல் அடுத்தடுத்த எண்கள் எல்லா வரிகளிலும் நிரப்பப்படும்.</span>';
+      const i = document.getElementById('voucherStartInput'); if (i) i.focus();
+    }
+    function voucherSuggestStart() {
+      const v = parseInt((document.getElementById('voucherStartInput') || {}).value, 10);
+      if (!v || v < 1) { alert('சரியான ஆரம்ப எண்ணை உள்ளிடவும்.'); return; }
+      fillVoucherSequence(v);
+    }
+    function voucherSuggestCancel() { const c = document.getElementById('voucherSuggestCard'); if (c) c.remove(); }
 
     // ── Voucher Numbers save ──
     async function saveVoucherNos() {
