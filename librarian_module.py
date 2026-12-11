@@ -928,6 +928,13 @@ def api_admin_upload_quarter():
             return jsonify({"success": False, "message": "சரியான வரிசைகள் எதுவும் இல்லை. நெடுவரிசை வரிசை: Library code, Magazine, Periodicity, Expected Date."}), 400
         quarters = sorted({r[0] for r in rows})
         with conn.cursor() as cur:
+            if mode == "replace" and request.form.get("confirm") != "1":
+                cur.execute("SELECT DISTINCT quarter FROM lib_schedule WHERE quarter = ANY(%s) ORDER BY quarter", (quarters,))
+                old_q = [r["quarter"] for r in cur.fetchall()]
+                if old_q:
+                    return jsonify({"success": False, "needConfirm": True, "message":
+                                    "%s அட்டவணை ஏற்கனவே உள்ளது. தொடர்ந்தால் அது முழுவதும் இந்தக் கோப்பால் மாற்றப்படும்; "
+                                    "Dashboard-இல் செய்த திருத்தங்கள் போய்விடும்." % ", ".join(old_q)})
             if mode == "replace":
                 cur.execute("DELETE FROM lib_schedule WHERE quarter = ANY(%s)", (quarters,))
             psycopg2.extras.execute_values(
@@ -1752,6 +1759,150 @@ def api_admin_magazine_libraries_export():
                     headers={"Content-Disposition": f"attachment; filename={fname}.xlsx"})
 
 
+# ---- Admin: இதழ் காலமுறை / வர வேண்டிய தேதி திருத்தம் ------------------------------------------- #
+@lib_bp.route("/api/admin/librarian/sched-edit/list")
+@admin_api
+def api_admin_sched_edit_list():
+    """ஒரு Quarter (விருப்பப்படி ஒரு நூலகம்): இதழ் → காலமுறை, தேதிகள், நூலக / பதிவு எண்ணிக்கை."""
+    code = (request.args.get("code") or "").strip()
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT quarter FROM lib_schedule GROUP BY quarter ORDER BY MIN(expected_date)")
+            quarters = [r["quarter"] for r in cur.fetchall()]
+            q = (request.args.get("quarter") or "").strip()
+            if q not in quarters:
+                q = _current_quarter(cur)
+            w, p = "s.quarter=%s", [q]
+            if code:
+                w += " AND s.code=%s"
+                p.append(code)
+            cur.execute("SELECT s.magazine, string_agg(DISTINCT NULLIF(s.periodicity,''), ' / ') AS periodicity, "
+                        "COUNT(DISTINCT s.code) AS libs FROM lib_schedule s WHERE " + w + " GROUP BY s.magazine", p)
+            mags = {r["magazine"]: {"magazine": r["magazine"], "periodicity": r["periodicity"] or "",
+                                    "libs": r["libs"], "dates": []} for r in cur.fetchall()}
+            cur.execute("SELECT s.magazine, s.expected_date, COUNT(*) AS libs, COUNT(r.code) AS receipts "
+                        "FROM lib_schedule s LEFT JOIN lib_receipts r ON r.code=s.code AND r.magazine=s.magazine "
+                        "AND r.expected_date=s.expected_date WHERE " + w +
+                        " GROUP BY s.magazine, s.expected_date ORDER BY s.magazine, s.expected_date", p)
+            for r in cur.fetchall():
+                mags[r["magazine"]]["dates"].append({"iso": r["expected_date"].isoformat(), "label": fmt_d(r["expected_date"]),
+                                                     "libs": r["libs"], "receipts": r["receipts"]})
+    finally:
+        conn.close()
+    return jsonify({"success": True, "quarters": quarters, "quarter": q,
+                    "items": sorted(mags.values(), key=lambda m: m["magazine"].casefold())})
+
+
+@lib_bp.route("/api/admin/librarian/sched-edit/save", methods=["POST"])
+@admin_api
+def api_admin_sched_edit_save():
+    """action: periodicity | change | delete | add. code காலி = அந்த இதழ் பெறும் எல்லா நூலகங்களும்."""
+    b = request.get_json(force=True, silent=True) or {}
+    action, q, mag, code = (str(b.get(k) or "").strip() for k in ("action", "quarter", "magazine", "code"))
+    per = str(b.get("periodicity") or "").strip()
+    old, new = parse_iso(b.get("date")), parse_iso(b.get("newDate"))
+    confirmed = bool(b.get("confirm"))
+
+    def fail(msg, status=400):
+        return jsonify({"success": False, "message": msg}), status
+
+    def ask(msg):
+        return jsonify({"success": False, "needConfirm": True, "message": msg})
+
+    if action not in ("periodicity", "change", "delete", "add") or not q or not mag:
+        return fail("தவறான கோரிக்கை.")
+    if action == "periodicity" and not per:
+        return fail("காலமுறையை உள்ளிடவும்.")
+    if action in ("change", "delete") and not old:
+        return fail("திருத்த வேண்டிய தேதி இல்லை.")
+    if action in ("change", "add") and not new:
+        return fail("புதிய தேதியைத் தேர்ந்தெடுக்கவும்.")
+    if action == "change" and old == new:
+        return fail("தேதியில் மாற்றம் இல்லை.")
+
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            w, p = "quarter=%s AND magazine=%s", [q, mag]
+            if code:
+                w += " AND code=%s"
+                p.append(code)
+            if action in ("change", "delete"):
+                w += " AND expected_date=%s"
+                p.append(old)
+            cur.execute("SELECT DISTINCT code FROM lib_schedule WHERE " + w, p)
+            codes = [r["code"] for r in cur.fetchall()]
+            if not codes:
+                return fail("பொருந்தும் வரிசைகள் இல்லை. பட்டியலைப் புதுப்பிக்கவும்.", 404)
+            n = len(codes)
+            other_q = new is not None and quarter_label(new) != q
+
+            if action == "periodicity":
+                cur.execute("UPDATE lib_schedule SET periodicity=%s WHERE " + w, [per] + p)
+                msg = "✅ %s — %d நூலகங்களுக்குக் காலமுறை \"%s\" என மாற்றப்பட்டது." % (mag, n, per)
+
+            elif action == "delete":
+                cur.execute("SELECT COUNT(*) AS n FROM lib_receipts WHERE magazine=%s AND expected_date=%s AND code=ANY(%s)",
+                            (mag, old, codes))
+                nr = cur.fetchone()["n"]
+                if not confirmed:
+                    return ask("%s — %s தேதியை %d நூலகங்களிலிருந்து நீக்கவா?%s" % (
+                        mag, fmt_d(old), n, (" %d வருகைப் பதிவுகளும் அழியும்." % nr) if nr else ""))
+                cur.execute("DELETE FROM lib_receipts WHERE magazine=%s AND expected_date=%s AND code=ANY(%s)",
+                            (mag, old, codes))
+                cur.execute("DELETE FROM lib_schedule WHERE " + w, p)
+                msg = "🗑 %s — %s தேதி %d நூலகங்களிலிருந்து நீக்கப்பட்டது." % (mag, fmt_d(old), n)
+
+            elif action == "change":
+                cur.execute("SELECT COUNT(*) AS n FROM lib_receipts a JOIN lib_receipts b ON b.code=a.code "
+                            "AND b.magazine=a.magazine AND b.expected_date=%s "
+                            "WHERE a.magazine=%s AND a.expected_date=%s AND a.code=ANY(%s)", (new, mag, old, codes))
+                clash = cur.fetchone()["n"]
+                if clash:
+                    return fail("⚠️ %d நூலகங்களில் %s, %s இரண்டு தேதிகளிலும் வருகைப் பதிவு உள்ளது. மாற்றம் செய்யப்படவில்லை." %
+                                (clash, fmt_d(old), fmt_d(new)))
+                cur.execute("SELECT COUNT(*) AS n FROM lib_schedule WHERE magazine=%s AND expected_date=%s AND code=ANY(%s)",
+                            (mag, new, codes))
+                merged = cur.fetchone()["n"]
+                if (merged or other_q) and not confirmed:
+                    notes = []
+                    if merged:
+                        notes.append("%d நூலகங்களில் %s ஏற்கனவே உள்ளது; இரண்டும் ஒன்றாகிவிடும்." % (merged, fmt_d(new)))
+                    if other_q:
+                        notes.append("%s வேறு Quarter (%s)-இல் வருகிறது." % (fmt_d(new), quarter_label(new)))
+                    return ask(" ".join(notes) + " தொடரவா?")
+                cur.execute("DELETE FROM lib_schedule s WHERE s.magazine=%s AND s.expected_date=%s AND s.code=ANY(%s) "
+                            "AND EXISTS (SELECT 1 FROM lib_schedule t WHERE t.code=s.code AND t.magazine=s.magazine "
+                            "AND t.expected_date=%s)", (mag, old, codes, new))
+                cur.execute("UPDATE lib_schedule SET expected_date=%s, quarter=%s "
+                            "WHERE magazine=%s AND expected_date=%s AND code=ANY(%s)",
+                            (new, quarter_label(new), mag, old, codes))
+                cur.execute("UPDATE lib_receipts SET expected_date=%s WHERE magazine=%s AND expected_date=%s AND code=ANY(%s)",
+                            (new, mag, old, codes))
+                moved = cur.rowcount
+                msg = "✅ %s — %s → %s (%d நூலகங்கள்%s)." % (
+                    mag, fmt_d(old), fmt_d(new), n, (", %d வருகைப் பதிவுகள் நகர்த்தப்பட்டன" % moved) if moved else "")
+
+            else:   # add
+                if other_q and not confirmed:
+                    return ask("%s வேறு Quarter (%s)-இல் வருகிறது. தொடரவா?" % (fmt_d(new), quarter_label(new)))
+                cur.execute("INSERT INTO lib_schedule (quarter, code, magazine, periodicity, expected_date) "
+                            "SELECT DISTINCT ON (code) %s, code, magazine, periodicity, %s::date FROM lib_schedule WHERE " + w +
+                            " ORDER BY code, expected_date DESC ON CONFLICT (code, magazine, expected_date) DO NOTHING",
+                            [quarter_label(new), new] + p)
+                added = cur.rowcount
+                msg = ("✅ %s — %s தேதி %d நூலகங்களுக்குச் சேர்க்கப்பட்டது." % (mag, fmt_d(new), added)) if added else \
+                      "அந்தத் தேதி ஏற்கனவே உள்ளது."
+        conn.commit()
+    except Exception as e:  # noqa: BLE001
+        conn.rollback()
+        return fail("பிழை: " + str(e), 500)
+    finally:
+        conn.close()
+    return jsonify({"success": True, "message": msg})
+
+
 # ---- Admin: ஒரு நூலகத்துக்காக Admin பதிவு செய்தல் ------------------------------------------------ #
 def _weeks_arg(v, default=CARRY_WEEKS):
     """weeks=0 -> வரம்பின்றி (None)."""
@@ -2210,6 +2361,12 @@ td{padding:8px 10px;border-bottom:1px solid #e3e8f4;vertical-align:top} tr.lib{c
 #cfov{position:fixed;inset:0;background:rgba(15,35,71,.55);z-index:60;display:none;align-items:center;justify-content:center;padding:16px}
 #cfov .box{background:#fff;border-radius:16px;max-width:440px;width:100%;padding:20px 22px;box-shadow:0 10px 40px rgba(0,0,0,.35);border-top:6px solid #c0392b}
 #cfov h3{margin:0 0 10px;font-size:18px;color:#a12b20} #cfov p{margin:0 0 14px;font-size:15px;line-height:1.55}
+#seov,#sqov{position:fixed;inset:0;background:rgba(15,35,71,.55);display:none;align-items:center;justify-content:center;padding:16px}
+#seov{z-index:58} #sqov{z-index:62}
+#seov .box,#sqov .box{background:#fff;border-radius:16px;width:100%;max-height:90vh;overflow:auto;padding:18px 20px;box-shadow:0 10px 40px rgba(0,0,0,.35);border-top:6px solid #1e4d8c}
+#seov .box{max-width:640px} #sqov .box{max-width:440px}
+.ser{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:8px 0;border-bottom:1px solid #e3e8f4}
+.ser input{width:auto;flex:1 1 150px;margin:0}
 .mbar{position:sticky;bottom:0;background:#fff;border-top:1px solid #d6ddee;padding:10px 0;margin-top:12px;display:none;gap:10px;align-items:center;flex-wrap:wrap}
 .chip{display:inline-block;background:#e8eefb;color:#1e4d8c;border-radius:999px;padding:3px 10px;font-size:12px;margin-right:6px}
 .top h1{flex:0 0 auto;min-width:0}
@@ -2337,7 +2494,32 @@ td{padding:8px 10px;border-bottom:1px solid #e3e8f4;vertical-align:top} tr.lib{c
   <div id="sstat" class="muted" style="margin:8px 0"></div>
   <div class="scroll"><table id="sctab" style="display:none"><thead><tr><th>வ.எண்.</th><th>இதழ்</th><th>Periodicity</th><th>நூலகங்கள்</th><th>வரும் தேதிகள்</th></tr></thead><tbody></tbody></table></div>
 </div>
+<div class="card">
+  <h2>⑥ இதழ் காலமுறை / வர வேண்டிய தேதி திருத்தம்</h2>
+  <p class="muted" style="margin:0 0 6px">Quarter-ஐத் தேர்ந்து <b>காட்டு</b> அழுத்தவும். இதழ் வரியில் உள்ள ✏️ பொத்தானால் காலமுறை, தேதிகளைத் திருத்தலாம். நூலகம் தேர்ந்தால் மாற்றம் அந்த நூலகத்துக்கு மட்டும்.</p>
+  <div class="flt">
+    <div><label>Quarter</label><select id="eq"></select></div>
+    <div><label>பொருந்தும் நூலகம்</label><select id="elib"><option value="">— எல்லா நூலகங்களும் —</option></select></div>
+    <div><label>இதழ் தேடல்</label><input type="text" id="es" placeholder="இதழ் பெயர்"></div>
+    <div class="btnrow"><button id="ego" type="button">🔍 காட்டு</button><button id="ehide" class="alt" type="button" style="display:none">🔼 மறை</button></div>
+  </div>
+  <div id="emsg" class="msg"></div>
+  <div class="scroll" style="margin-top:10px"><table id="etab" style="display:none"><thead><tr><th>வ.எண்.</th><th>இதழ்</th><th>காலமுறை</th><th>நூலகங்கள்</th><th>வர வேண்டிய தேதிகள்</th><th></th></tr></thead><tbody></tbody></table></div>
 </div>
+</div>
+<div id="seov"><div class="box">
+  <h3 id="setitle" style="margin:0 0 4px;color:#0f2347"></h3><p class="muted" id="sescope" style="margin:0 0 8px"></p>
+  <label>காலமுறை</label>
+  <div class="ser"><input type="text" id="seper" list="seperl"><button id="sepsave" class="sm" type="button">💾 சேமி</button></div>
+  <datalist id="seperl"><option value="Weekly"><option value="Twice Weekly"><option value="Fortnightly"><option value="Monthly"><option value="Bimonthly"><option value="Quarterly"><option value="Semiannually"><option value="Yearly"></datalist>
+  <label style="margin-top:12px">வர வேண்டிய தேதிகள்</label><div id="sedates"></div>
+  <label style="margin-top:12px">புதிய தேதி சேர்க்க</label>
+  <div class="ser"><input type="date" id="senew"><button id="seadd" class="sm" type="button">➕ சேர்</button></div>
+  <div id="semsg" class="msg"></div>
+  <div style="text-align:right;margin-top:10px"><button id="seclose" class="alt" type="button">✖ மூடு</button></div>
+</div></div>
+<div id="sqov"><div class="box"><h3 style="margin:0 0 10px">⚠️ உறுதி செய்யவும்</h3><p id="sqtxt" style="line-height:1.55"></p>
+<div style="display:flex;gap:10px"><button id="sqno" class="alt" style="flex:1" type="button">ரத்து</button><button id="sqyes" class="danger" style="flex:1" type="button">ஆம், தொடர்</button></div></div></div>
 <div id="pdov"><div class="box">
   <div class="hd"><h3 id="pdtitle"></h3><span class="chip" id="pdcat"></span><button id="pdx1" class="alt sm" type="button">✖ மூடு</button></div>
   <div class="kpi" id="pdkpi"></div>
@@ -2374,7 +2556,7 @@ function say(id,ok,t,warn){const m=$(id);m.className='msg '+(ok?'ok':'err');m.te
 async function api(u,o){const r=await fetch(u,o);if(r.status===401){location.href='/login';throw 0}return r.json()}
 
 async function loadOverview(){
-  OV=await api('/api/admin/librarian/overview');loadSched().catch(()=>{});
+  OV=await api('/api/admin/librarian/overview');loadSched().catch(()=>{});if(ESHOW)loadEdit().catch(()=>{});
   $('libcnt').textContent=OV.libraries;
   const fc=$('fcat');fc.length=1;OV.categories.forEach(c=>{const o=el('option',{value:c},ab(c));fc.appendChild(o)});
   const pc=$('pcat'),pk=pc.value;pc.length=1;OV.categories.forEach(c=>pc.appendChild(el('option',{value:c},ab(c))));pc.value=pk;
@@ -2391,7 +2573,9 @@ $('qgo').onclick=async()=>{
   const f=$('qfile').files[0];if(!f){say('qmsg',false,'கோப்பைத் தேர்ந்தெடுக்கவும்.');return}
   const fd=new FormData();fd.append('file',f);fd.append('mode',$('qreplace').checked?'replace':'add');
   $('qgo').disabled=true;say('qmsg',true,'ஏற்றுகிறது… (பெரிய கோப்புக்கு சில விநாடிகள் ஆகலாம்)');
-  try{const d=await api('/api/admin/librarian/upload-quarter',{method:'POST',body:fd});say('qmsg',d.success,d.message,d.warnings);if(d.success){$('qfile').value='';loadOverview();refreshShown()}}
+  try{let d=await api('/api/admin/librarian/upload-quarter',{method:'POST',body:fd});
+    if(d.needConfirm){if(!await askBox(d.message)){say('qmsg',false,'ஏற்றம் ரத்து செய்யப்பட்டது.');return}fd.append('confirm','1');d=await api('/api/admin/librarian/upload-quarter',{method:'POST',body:fd})}
+    say('qmsg',d.success,d.message,d.warnings);if(d.success){$('qfile').value='';loadOverview();refreshShown()}}
   catch(e){say('qmsg',false,'ஏற்ற முடியவில்லை (நேரம் முடிந்திருக்கலாம்): '+e)}finally{$('qgo').disabled=false}};
 $('lgo').onclick=async()=>{
   const f=$('lfile').files[0];if(!f){say('lmsg',false,'கோப்பைத் தேர்ந்தெடுக்கவும்.');return}
@@ -2693,4 +2877,62 @@ setSchedShown(false);
 $('sxl').onclick=()=>{if(SRANGE)location.href='/api/admin/librarian/schedule-dates-export?fmt=xlsx&q='+encodeURIComponent($('sq').value.trim())};
 $('spdf').onclick=()=>{if(SRANGE)location.href='/api/admin/librarian/schedule-dates-export?fmt=pdf&q='+encodeURIComponent($('sq').value.trim())};
 loadRange(true).catch(()=>{}).then(()=>loadOverview());loadLibs();
+/* ---------- ⑥ இதழ் காலமுறை / தேதி திருத்தம் ---------- */
+let EDIT=[],ESHOW=false,ECUR='',ECODE='',EQ='';
+function askBox(text){return new Promise(res=>{$('sqtxt').textContent=text;$('sqov').style.display='flex';
+  const done=v=>{$('sqov').style.display='none';res(v)};$('sqyes').onclick=()=>done(true);$('sqno').onclick=()=>done(false)})}
+function setEditShown(v){ESHOW=v;$('etab').style.display=v?'':'none';$('ehide').style.display=v?'':'none'}
+async function loadEdit(){
+  const code=$('elib').value;
+  const d=await api('/api/admin/librarian/sched-edit/list?quarter='+encodeURIComponent($('eq').value)+'&code='+encodeURIComponent(code));
+  if(!d.success){say('emsg',false,d.message||'பிழை');return}
+  const s=$('eq');s.length=0;d.quarters.forEach(q=>s.appendChild(el('option',{value:q},q)));s.value=d.quarter;
+  EDIT=d.items;ECODE=code;EQ=d.quarter;renderEdit()}
+function renderEdit(){
+  const tb=$('etab').querySelector('tbody');tb.innerHTML='';
+  const q=$('es').value.trim().toLowerCase();
+  const rows=EDIT.filter(x=>!q||x.magazine.toLowerCase().indexOf(q)>=0);
+  rows.forEach((x,i)=>{const tr=el('tr');
+    const dates=x.dates.map(t=>t.label.slice(0,5)+(t.libs===x.libs?'':' ('+t.libs+')')).join(', ');
+    [i+1,x.magazine,x.periodicity,x.libs,dates].forEach(v=>tr.appendChild(td(v)));
+    const c=el('td'),b=el('button',{class:'sm alt',type:'button'},'✏️ திருத்து');b.onclick=()=>openEdit(x.magazine);c.appendChild(b);tr.appendChild(c);tb.appendChild(tr)});
+  if(!rows.length){const tr=el('tr'),c=td('இதழ்கள் இல்லை.','muted');c.colSpan=6;tr.appendChild(c);tb.appendChild(tr)}}
+function drawEdit(){
+  const x=EDIT.find(m=>m.magazine===ECUR);
+  if(!x){$('seov').style.display='none';return}
+  $('setitle').textContent=x.magazine;
+  const lib=ECODE?($('elib').selectedOptions[0]||{}).textContent:'';
+  $('sescope').textContent=EQ+' · '+(ECODE?'இந்த நூலகத்துக்கு மட்டும்: '+lib:'எல்லா நூலகங்களுக்கும் ('+x.libs+')');
+  const mixed=x.periodicity.indexOf(' / ')>=0;$('seper').value=mixed?'':x.periodicity;$('seper').placeholder=mixed?'பல காலமுறைகள்: '+x.periodicity:'காலமுறை';$('senew').value='';
+  const box=$('sedates');box.innerHTML='';
+  x.dates.forEach(t=>{const r=el('div',{class:'ser'}),inp=el('input',{type:'date',value:t.iso});
+    const sv=el('button',{class:'sm',type:'button'},'💾 மாற்று');sv.onclick=()=>saveEdit({action:'change',date:t.iso,newDate:inp.value});
+    const rm=el('button',{class:'sm danger',type:'button'},'🗑 நீக்கு');rm.onclick=()=>saveEdit({action:'delete',date:t.iso});
+    r.appendChild(inp);r.appendChild(sv);r.appendChild(rm);
+    r.appendChild(el('span',{class:'muted'},t.libs+' நூலகம்'+(t.receipts?' · '+t.receipts+' பதிவு':'')));box.appendChild(r)})}
+function openEdit(mag){ECUR=mag;$('semsg').className='msg';$('semsg').textContent='';drawEdit();$('seov').style.display='flex'}
+let EBUSY=false;
+async function saveEdit(extra){
+  if(EBUSY)return;EBUSY=true;
+  const body=Object.assign({quarter:EQ,magazine:ECUR,code:ECODE},extra);
+  const post=()=>api('/api/admin/librarian/sched-edit/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  try{say('semsg',true,'சேமிக்கிறது…');let d=await post();
+    if(d.needConfirm){if(!await askBox(d.message)){$('semsg').textContent='';$('semsg').className='msg';return}body.confirm=true;d=await post()}
+    if(d.success){await loadEdit();drawEdit();say('emsg',true,d.message);loadOverview();refreshShown();if(MCODE)loadMark()}
+    say('semsg',d.success,d.message)}
+  catch(e){say('semsg',false,'சேமிக்க முடியவில்லை: '+e)}finally{EBUSY=false}}
+$('ego').onclick=async()=>{setEditShown(true);$('emsg').className='msg';$('emsg').textContent='';await loadEdit()};
+$('ehide').onclick=()=>setEditShown(false);
+$('es').oninput=()=>{if(ESHOW)renderEdit()};
+$('eq').onchange=()=>{if(ESHOW)loadEdit()};
+$('elib').onchange=()=>{if(ESHOW)loadEdit()};
+$('sepsave').onclick=()=>saveEdit({action:'periodicity',periodicity:$('seper').value.trim()});
+$('seadd').onclick=()=>saveEdit({action:'add',newDate:$('senew').value});
+$('seclose').onclick=()=>{$('seov').style.display='none'};
+async function initEdit(){
+  const q=await api('/api/admin/librarian/quarter-magazines');
+  const s=$('eq');s.length=0;q.quarters.forEach(v=>s.appendChild(el('option',{value:v},v)));s.value=q.quarter;
+  const r=await api('/api/admin/librarian/libraries');
+  (r.categories||[]).forEach(c=>{const g=el('optgroup',{label:ab(c.category||c.name)});c.libraries.forEach(l=>g.appendChild(el('option',{value:l.code},l.name)));$('elib').appendChild(g)})}
+initEdit().catch(()=>{});
 </script></body></html>"""
