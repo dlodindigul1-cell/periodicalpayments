@@ -128,3 +128,6 @@ ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS part INTEGER NOT NULL DEFAULT 1;
 
 -- பில் பாஸ் செய்த நாள் (payment_date = வங்கி ECS வழங்கிய தேதி)
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS bill_pass_date DATE;
+
+-- Payment Voucher PDF பதிவிறக்கி முடித்த Set-கள்
+CREATE TABLE IF NOT EXISTS closed_bill_sets (quarter TEXT NOT NULL, set_no TEXT NOT NULL, closed_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (quarter, set_no));

@@ -108,6 +108,8 @@ def ensure_part_schema():
             cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS months TEXT")
             # பில் பாஸ் செய்த நாள் (payment_date = வங்கி ECS வழங்கிய தேதி; Transaction பதிவில் உள்ளிடப்படும்)
             cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS bill_pass_date DATE")
+            # Payment Voucher PDF பதிவிறக்கி முடித்த Set-கள்
+            cur.execute("CREATE TABLE IF NOT EXISTS closed_bill_sets (quarter TEXT NOT NULL, set_no TEXT NOT NULL, closed_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (quarter, set_no))")
             # மெயில் அனுப்பிய விவரம் (திரையில் உறுதிப்படுத்தல் + Brevo Logs-ல் தேட)
             cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS mail_sent_at TIMESTAMPTZ")
             cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS mail_to TEXT")
@@ -2171,6 +2173,10 @@ def api_save_payment_processing():
                             }
                         ), 400
 
+            if set_no in _closed_bill_sets(cur, quarter) and set_no != (row["bill_set_no"] or "").strip():
+                return jsonify({"success": False, "message":
+                    f"Set {set_no} ({quarter}) Voucher எடுத்து முடிக்கப்பட்டது. வேறு Set தேர்ந்தெடுக்கவும்."}), 400
+
             cur.execute(
                 """
                 UPDATE payments SET
@@ -2207,7 +2213,8 @@ def api_save_payment_processing():
             full = _full_bill_sets(cur, quarter)
             if set_no in full and set_no != (row["bill_set_no"] or "").strip():
                 cur_no = q_int(set_no)
-                free = [n for n in range(1, 26) if str(n) not in full]
+                used = set(full) | set(_closed_bill_sets(cur, quarter))
+                free = [n for n in range(1, 26) if str(n) not in used]
                 nxt = next((n for n in free if n > cur_no), free[0] if free else None)
                 set_full = {"set": set_no, "quarter": quarter, "max": VOUCHER_MAX_ROWS, "next": nxt}
             conn.commit()
@@ -4465,6 +4472,26 @@ def _full_bill_sets(cur, quarter, magazine="", part=1):
     return [r["s"] for r in cur.fetchall()]
 
 
+def _closed_bill_sets(cur, quarter):
+    """Payment Voucher PDF பதிவிறக்கி முடித்த Set எண்கள்."""
+    cur.execute("SELECT set_no FROM closed_bill_sets WHERE quarter=%s", (quarter,))
+    return [r["set_no"] for r in cur.fetchall()]
+
+
+@app.route("/api/payments/set-reopen", methods=["POST"])
+def api_payment_set_reopen():
+    data = request.get_json(force=True) or {}
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM closed_bill_sets WHERE quarter=%s AND set_no=%s",
+                        (str(data.get("quarter") or ""), str(data.get("setNo") or "")))
+            conn.commit()
+        return jsonify({"success": True})
+    finally:
+        conn.close()
+
+
 @app.route("/api/payments/set-count")
 def api_payment_set_count():
     """தொகை வழங்கும் படிவம்: தேர்ந்த Quarter + Bill Set No-ல் ஏற்கனவே எத்தனை பட்டியல்கள் (இதழ்/Part) உள்ளன.
@@ -4482,8 +4509,9 @@ def api_payment_set_count():
         conn = get_conn()
         try:
             with conn.cursor() as cur:
-                full = _full_bill_sets(cur, quarter, magazine, part)
-            return jsonify({"success": True, "max": VOUCHER_MAX_ROWS, "fullSets": full})
+                closed = _closed_bill_sets(cur, quarter)
+                full = sorted(set(_full_bill_sets(cur, quarter, magazine, part)) | set(closed))
+            return jsonify({"success": True, "max": VOUCHER_MAX_ROWS, "fullSets": full, "closedSets": closed})
         finally:
             conn.close()
     conn = get_conn()
@@ -4500,7 +4528,8 @@ def api_payment_set_count():
             cur.execute("SELECT COUNT(*) AS n FROM payments WHERE quarter=%s AND TRIM(COALESCE(bill_set_no,''))=%s",
                         (quarter, set_no))
             total = int(cur.fetchone()["n"])
-        return jsonify({"success": True, "count": n, "total": total, "max": VOUCHER_MAX_ROWS})
+            closed = set_no in _closed_bill_sets(cur, quarter)
+        return jsonify({"success": True, "closed": closed, "count": n, "total": total, "max": VOUCHER_MAX_ROWS})
     finally:
         conn.close()
 
@@ -5354,6 +5383,13 @@ def api_payment_voucher_pdf():
         if d["totalRows"] > VOUCHER_MAX_ROWS:
             return jsonify({"success": False, "message": f"அதிகபட்சம் {VOUCHER_MAX_ROWS} இதழ்கள் மட்டுமே"}), 400
         pdf_bytes = build_payment_voucher_pdf(d, file_no, doc_date)
+        # PDF உருவானதும் இந்த Set "முடிந்தது"
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO closed_bill_sets (quarter, set_no) "
+                "SELECT DISTINCT quarter, TRIM(bill_set_no) FROM payments WHERE bill_set_no=%s AND quarter = ANY(%s) "
+                "ON CONFLICT DO NOTHING", (set_no, _qlist(quarter)))
+        conn.commit()
         return send_file(
             io.BytesIO(pdf_bytes),
             mimetype="application/pdf",
@@ -7362,6 +7398,10 @@ def api_fx_update_payment():
                 if cur.fetchone()["n"] >= VOUCHER_MAX_ROWS:
                     return jsonify({"success": False, "message":
                         "Set %s-ல் (%s) %d இதழ்கள் முடிவுற்றன. வேறு Set எண் கொடுக்கவும்." % (bill_set_no, new_q, VOUCHER_MAX_ROWS)}), 400
+            if bill_set_no and (bill_set_no, new_q) != ((old["bill_set_no"] or "").strip(), old["quarter"]) \
+                    and bill_set_no in _closed_bill_sets(cur, new_q):
+                return jsonify({"success": False, "message":
+                    "Set %s (%s) Voucher எடுத்து முடிக்கப்பட்டது. வேறு Set எண் கொடுக்கவும்." % (bill_set_no, new_q)}), 400
             months_req = None
             if isinstance(data.get("months"), list):
                 months_req = sorted({x for x in (q_int(v) for v in data.get("months")) if 1 <= x <= 3})

@@ -1104,6 +1104,7 @@
               <option value="">-- தேர்ந்தெடுக்கவும் --</option>
             </select>
             <div id="billSetWarn" aria-live="polite" style="display:none;margin-top:6px;padding:10px 12px;border:1px solid;border-radius:8px;font-size:13px;line-height:1.6;"></div>
+            <div id="closedSetsBox" style="display:none;margin-top:6px;font-size:12.5px;line-height:2;"></div>
           </div>
           <div class="field">
             <label>8. குறிப்பு (Remarks)</label>
@@ -2099,21 +2100,42 @@
     async function refreshBillSets(saved) {
       const quarter = document.getElementById('quarterSelect').value;
       const seq = ++_billSetSeq;
-      let full = [];
+      let full = [], closed = [];
       if (quarter) {
         try {
           const r = await fetch('/api/payments/set-count?' + new URLSearchParams({
             quarter, magazine: document.getElementById('magazineSelect').value || '',
             part: (typeof currentPart !== 'undefined' && currentPart) ? currentPart : 1 }));
           const d = await r.json();
-          if (d.success) full = d.fullSets || [];
+          if (d.success) { full = d.fullSets || []; closed = d.closedSets || []; }
         } catch (e) { /* பட்டியல் கிடைக்காவிட்டால் எல்லா Set-களும் காட்டப்படும்; server தடுக்கும் */ }
       }
       if (seq !== _billSetSeq) return;   // இடையில் வேறு தேர்வு
       let keep = String(saved || '');
       if (!keep && _nextSet && _nextSet.quarter === quarter && !full.includes(_nextSet.set)) keep = _nextSet.set;
       _fillBillSetOptions(full, keep);
+      _showClosedSets(quarter, closed);
       checkBillSetFull();
+    }
+
+    function _showClosedSets(quarter, closed) {
+      const box = document.getElementById('closedSetsBox');
+      box.textContent = '';
+      box.style.display = closed.length ? 'block' : 'none';
+      if (!closed.length) return;
+      box.append('🔒 Voucher முடித்த Set (மீண்டும் திறக்க அழுத்தவும்): ');
+      closed.slice().sort((a, b) => a - b).forEach(no => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.textContent = 'Set ' + no;
+        b.style.cssText = 'margin:0 4px;padding:2px 10px;border:1px solid #bbb;border-radius:12px;background:#fff;cursor:pointer;';
+        b.onclick = async () => {
+          if (!confirm('Set ' + no + ' (' + quarter + ') மீண்டும் திறக்கவா?')) return;
+          await fetch('/api/payments/set-reopen', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ quarter, setNo: no }) });
+          await refreshBillSets(document.getElementById('billSetNo').value);
+        };
+        box.appendChild(b);
+      });
     }
 
     // ─── Bill Set No populate ───
@@ -2148,6 +2170,7 @@
         const d = await r.json();
         if (!d.success) { w.style.display = 'none'; return { full: false }; }
         if (document.getElementById('billSetNo').value !== set) return { full: false };   // இடையில் Set மாறியிருந்தால்
+        if (d.closed) { w.style.display = 'none'; return { full: true, closed: true, max: d.max }; }
         const full = d.count >= d.max;          // இந்த இதழைச் சேர்க்க இடம் இல்லை
         const total = d.total;                  // இதுவரை பதிவானவை
         const [fg, bg, bd] = total >= d.max ? ['#a12622', '#fdecea', '#f5b5ae']
@@ -2648,6 +2671,7 @@
       document.getElementById('remarks').value = '';
       document.getElementById('billSetNo').value = '';
       document.getElementById('billSetWarn').style.display = 'none';
+      document.getElementById('closedSetsBox').style.display = 'none';
       _nextSet = null;
     }
     function showMailOptions() {
@@ -3493,7 +3517,6 @@
 
         // புதிய format: { unpaid: [...], paid: [{name, paymentDate}, ...] }
         const unpaid = result.unpaid || [];
-        const paid   = result.paid   || [];
         const pinfo  = result.info   || {};
         const partTxt = n => {
           const i = pinfo[n]; if (!i) return '';
@@ -3519,26 +3542,10 @@
           sel.appendChild(grp1);
         }
 
-        // Group 2: ஏற்கனவே தொகை வழங்கப்பட்டவை
-        if (paid.length > 0) {
-          const grp2 = document.createElement('optgroup');
-          grp2.label = '✅ ஏற்கனவே தொகை வழங்கப்பட்டவை (' + paid.length + ')';
-          paid.forEach(p => {
-            const o = document.createElement('option');
-            o.value = p.name;
-            o.textContent = p.name + '  ✓ ' + p.paymentDate + partTxt(p.name);
-            warnClr(o, p.name);
-            o.dataset.paid = 'true';
-            o.dataset.paymentDate = p.paymentDate;
-            grp2.appendChild(o);
-          });
-          sel.appendChild(grp2);
-        }
-
         document.getElementById('magazineSection').style.display = 'block';
-        const total = unpaid.length + paid.length;
-        setStatus('paymentStatus', 'success',
-          '✅ ' + total + ' இதழ்கள் — ' + unpaid.length + ' நிலுவை, ' + paid.length + ' வழங்கப்பட்டவை');
+        setStatus('paymentStatus', 'success', unpaid.length
+          ? '✅ தொகை வழங்க வேண்டியவை: ' + unpaid.length + ' இதழ்கள்'
+          : '✅ இந்த Quarter-ல் தொகை வழங்க வேண்டிய இதழ்கள் இல்லை.');
       } catch(e) {
         setStatus('paymentStatus', 'error', '❌ பிழை: ' + e.message);
       }
@@ -3745,7 +3752,7 @@
       // ⚠️ தேர்ந்த Set-ல் ஏற்கனவே 10 பட்டியல்கள் இருந்தால் உறுதிப்படுத்தல்
       const _setChk = await checkBillSetFull();
       if (_setChk.full) {
-        hideLoading(btn); setStatus('paymentStatus', 'error', '❌ Set ' + _chkSet + '-ல் ' + _setChk.max + ' இதழ்கள் முடிவுற்றன — வேறு Set தேர்ந்தெடுக்கவும்.'); return;
+        hideLoading(btn); setStatus('paymentStatus', 'error', '❌ Set ' + _chkSet + (_setChk.closed ? ' Voucher எடுத்து முடிக்கப்பட்டது' : '-ல் ' + _setChk.max + ' இதழ்கள் முடிவுற்றன') + ' — வேறு Set தேர்ந்தெடுக்கவும்.'); return;
       }
 
       // ✅ BUG FIX: netPayable JS-லேயே கணக்கிட்டு அனுப்பு
