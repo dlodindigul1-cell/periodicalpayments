@@ -4496,7 +4496,11 @@ def api_payment_set_count():
                 params += [magazine, part]
             cur.execute(sql, tuple(params))
             n = int(cur.fetchone()["n"])
-        return jsonify({"success": True, "count": n, "max": VOUCHER_MAX_ROWS})
+            # live card-க்கு: தற்போதைய இதழையும் சேர்த்த மொத்தம்
+            cur.execute("SELECT COUNT(*) AS n FROM payments WHERE quarter=%s AND TRIM(COALESCE(bill_set_no,''))=%s",
+                        (quarter, set_no))
+            total = int(cur.fetchone()["n"])
+        return jsonify({"success": True, "count": n, "total": total, "max": VOUCHER_MAX_ROWS})
     finally:
         conn.close()
 

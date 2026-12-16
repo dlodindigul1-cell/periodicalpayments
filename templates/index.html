@@ -1103,7 +1103,7 @@
             <select id="billSetNo" onchange="_nextSet = null; checkBillSetFull()">
               <option value="">-- தேர்ந்தெடுக்கவும் --</option>
             </select>
-            <div id="billSetWarn" style="display:none;margin-top:6px;padding:8px 10px;background:#fdecea;border:1px solid #f5b5ae;border-radius:8px;color:#a12622;font-size:12.5px;line-height:1.5;"></div>
+            <div id="billSetWarn" aria-live="polite" style="display:none;margin-top:6px;padding:10px 12px;border:1px solid;border-radius:8px;font-size:13px;line-height:1.6;"></div>
           </div>
           <div class="field">
             <label>8. குறிப்பு (Remarks)</label>
@@ -2148,14 +2148,17 @@
         const d = await r.json();
         if (!d.success) { w.style.display = 'none'; return { full: false }; }
         if (document.getElementById('billSetNo').value !== set) return { full: false };   // இடையில் Set மாறியிருந்தால்
-        if (d.count >= d.max) {
-          w.innerHTML = '⚠️ <b>Set ' + set + '</b>-ல் (' + quarter + ') ஏற்கனவே <b>' + d.count + '</b> பட்டியல்கள் உள்ளன. ' +
-            'ஒரு Payment Voucher-ல் அதிகபட்சம் ' + d.max + ' மட்டுமே இடம்பெறும் — இதையும் சேர்த்தால் Voucher PDF வராது. வேறு Set தேர்ந்தெடுக்கவும்.';
-          w.style.display = 'block';
-          return { full: true, count: d.count, max: d.max };
-        }
-        w.style.display = 'none';
-        return { full: false, count: d.count, max: d.max };
+        const full = d.count >= d.max;          // இந்த இதழைச் சேர்க்க இடம் இல்லை
+        const total = d.total;                  // இதுவரை பதிவானவை
+        const [fg, bg, bd] = total >= d.max ? ['#a12622', '#fdecea', '#f5b5ae']
+          : total >= d.max - 2 ? ['#8a4b00', '#fff3e0', '#ffcc80'] : ['#1b5e20', '#e8f5e9', '#a5d6a7'];
+        w.style.color = fg; w.style.background = bg; w.style.borderColor = bd;
+        w.innerHTML = '📦 <b>Set ' + set + '</b> (' + quarter + ')<br>இதுவரை <b>' + total + ' / ' + d.max + '</b> இதழ்கள் பதிவாகி உள்ளன. ' +
+          (total < d.max ? 'இன்னும் <b>' + (d.max - total) + '</b> சேர்க்கலாம்.' : 'Set முடிவுற்றது.') +
+          '<div style="margin-top:6px;height:7px;border-radius:4px;background:rgba(0,0,0,.1);overflow:hidden;">' +
+          '<div style="height:100%;width:' + Math.min(100, total * 100 / d.max) + '%;background:' + fg + ';"></div></div>';
+        w.style.display = 'block';
+        return { full, count: d.count, max: d.max };
       } catch (e) { w.style.display = 'none'; return { full: false }; }
     }
 
@@ -2644,6 +2647,8 @@
       document.getElementById('excessWarning').style.display    = 'none'; document.getElementById('priceInfoCard').style.display = 'none';
       document.getElementById('remarks').value = '';
       document.getElementById('billSetNo').value = '';
+      document.getElementById('billSetWarn').style.display = 'none';
+      _nextSet = null;
     }
     function showMailOptions() {
       hideAll();
@@ -3782,6 +3787,8 @@
           // இதழ் பட்டியலைப் புதுப்பி (சேமித்த இதழ் 'வழங்கப்பட்டவை' பிரிவுக்குச் செல்லும்)
           if (document.getElementById('quarterSelect').value && LangSel.get('paymentForm')) await loadMagazinesForQuarter();
           setStatus('paymentStatus', 'success', '✅ வெற்றி! ' + result.message);
+          // அதே Set தேர்வாகவே இருக்கும் — live card புதிய எண்ணிக்கையைக் காட்டும்
+          _nextSet = result.setFull ? null : { quarter: _savedQtr, set: _chkSet };
           await refreshBillSets();
           if (result.setFull) await showSetFullCard(result.setFull);
           // குழுவில் மீதமுள்ள இதழ்கள் — பட்டியல் + ஒரே கிளிக்கில் அடுத்ததற்குச் செல்ல
