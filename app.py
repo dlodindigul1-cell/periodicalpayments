@@ -106,6 +106,8 @@ def ensure_part_schema():
         with conn.cursor() as cur:
             cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS part INTEGER NOT NULL DEFAULT 1")
             cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS months TEXT")
+            # பில் பாஸ் செய்த நாள் (payment_date = வங்கி ECS வழங்கிய தேதி; Transaction பதிவில் உள்ளிடப்படும்)
+            cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS bill_pass_date DATE")
             # மெயில் அனுப்பிய விவரம் (திரையில் உறுதிப்படுத்தல் + Brevo Logs-ல் தேட)
             cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS mail_sent_at TIMESTAMPTZ")
             cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS mail_to TEXT")
@@ -2088,16 +2090,15 @@ def api_save_payment_processing():
     non_supply = q_int(data.get("nonSupply"))
     net_payable = q_num(data.get("netPayable"))
     amount_now_paid = round(q_num(data.get("amountNowPaid")))  # Rupees மட்டும் — Paisa இல்லை
-    payment_date = data.get("paymentDate") or None
+    # பில் பாஸ் நாள் தானாக (IST). ECS வழங்கும் தேதி Bank Transaction பதிவின்போது மாவட்ட அலுவலர் வழங்கிய தேதியாக வரும்.
+    pass_date = datetime.now(IST).date()
     remarks = data.get("remarks")
     bill_set_no = data.get("billSetNo")
 
-    # கட்டாய விவரங்கள்: தொகை (>0), வழங்கும் தேதி, Bill Set No
+    # கட்டாய விவரங்கள்: தொகை (>0), Bill Set No
     missing = []
     if amount_now_paid <= 0:
         missing.append("இப்போது வழங்கும் தொகை")
-    if not payment_date:
-        missing.append("வழங்கும் தேதி")
     if not str(bill_set_no or "").strip():
         missing.append("பில் செட் நம்பர்")
     if missing:
@@ -2168,11 +2169,13 @@ def api_save_payment_processing():
                 """
                 UPDATE payments SET
                     non_supply=%s, deduction=%s, net_payable=%s,
-                    paid_amt=%s, payment_date=%s, remarks=%s, bill_set_no=%s, updated_at=now()
+                    paid_amt=%s, bill_pass_date=%s,
+                    payment_date=CASE WHEN COALESCE(transaction_no,'')='' THEN %s ELSE payment_date END,
+                    remarks=%s, bill_set_no=%s, updated_at=now()
                 WHERE magazine=%s AND quarter=%s AND part=%s
                 RETURNING sno, invoice_no, invoice_date, requested_amt
                 """,
-                (non_supply, deduction, net_payable, amount_now_paid, payment_date, remarks, bill_set_no,
+                (non_supply, deduction, net_payable, amount_now_paid, pass_date, pass_date, remarks, bill_set_no,
                  magazine, quarter, part),
             )
             fresh = cur.fetchone()
@@ -2305,7 +2308,7 @@ def api_get_transactions():
 
 @app.route("/api/payments/transactions", methods=["POST"])
 def api_save_transactions():
-    updates = request.get_json(force=True) or []  # [{row, transactionNo}]
+    updates = request.get_json(force=True) or []  # [{row, transactionNo, paymentDate: YYYY-MM-DD}]
     conn = get_conn()
     updated, errors, blocked_msgs = 0, [], set()
     try:
@@ -2328,10 +2331,21 @@ def api_save_transactions():
                 try:
                     row = int(item.get("row"))
                     tx = str(item.get("transactionNo", "")).strip()
+                    if not tx:
+                        continue
+                    try:
+                        ecs_date = date.fromisoformat(str(item.get("paymentDate") or "").strip())
+                    except ValueError:
+                        errors.append(f"Transaction {tx}: வழங்கும் தேதி தேவை")
+                        continue
+                    if ecs_date > datetime.now(IST).date():
+                        errors.append(f"Transaction {tx}: எதிர்காலத் தேதி ஏற்க முடியாது")
+                        continue
                     # குழுவில் மற்ற இதழ்கள் பாக்கி இருந்தாலும் தடை இல்லை — எச்சரிக்கை திரையில் மட்டும்
                     cur.execute(
-                        "UPDATE payments SET transaction_no=%s, updated_at=now() WHERE id=%s",
-                        (tx, row),
+                        "UPDATE payments SET transaction_no=%s, bill_pass_date=COALESCE(bill_pass_date, payment_date), "
+                        "payment_date=%s, updated_at=now() WHERE id=%s AND payment_date IS NOT NULL",
+                        (tx, ecs_date, row),
                     )
                     updated += 1
                 except Exception as e:  # noqa: BLE001
@@ -5526,7 +5540,7 @@ def api_mail_sent():
             key = r["pdf_url"] or f"row-{r['id']}"
             g = groups.get(key)
             if g is None:
-                g = groups[key] = {"quarter": r["quarter"] or "", "to": (r["mail_to"] or r["email_id"] or "").strip(),
+                g = groups[key] = {"id": r["id"], "quarter": r["quarter"] or "", "to": (r["mail_to"] or r["email_id"] or "").strip(),
                                    "sentAtRaw": r["mail_sent_at"], "messageId": r["mail_message_id"] or "",
                                    "vendor": vendor_display_name(r["vendor_name"], r["payee_name"], r["magazine"]),
                                    "items": [], "total": 0.0}
@@ -5612,6 +5626,11 @@ def api_mail_pdf(payment_id):
             if r0 and r0["pdf_url"]:
                 cur.execute("SELECT id FROM payments WHERE pdf_url=%s", (r0["pdf_url"],))
                 ids = [r["id"] for r in cur.fetchall()] or ids
+            else:
+                # மெயில் அனுப்பும் முன் — அனுப்பப்படவுள்ள அதே குழு
+                group, _ = fetch_mail_group(cur, payment_id)
+                if group and payment_id in {m["id"] for m in group}:
+                    ids = [m["id"] for m in group]
             members = [fetch_payment_for_mail(cur, i) for i in ids]
             members = [m for m in members if m]
         if not members:
@@ -5622,7 +5641,7 @@ def api_mail_pdf(payment_id):
         return send_file(
             io.BytesIO(pdf_bytes),
             mimetype="application/pdf",
-            as_attachment=False,
+            as_attachment=request.args.get("dl") == "1",
             download_name=f"{base} - {members[0]['quarter']}.pdf".replace("/", "-"),
         )
     finally:

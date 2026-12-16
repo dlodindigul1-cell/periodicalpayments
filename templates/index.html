@@ -1096,14 +1096,10 @@
             <label>5. இப்போது வழங்கும் தொகை <span class="req">*</span> <span style="font-weight:400; color:var(--muted); font-size:12px;">(Rupees மட்டும், Paisa இல்லை)</span></label>
             <input type="number" id="amountNowPaid" step="1" placeholder="0" onchange="this.value = this.value ? Math.round(parseFloat(this.value)) : ''">
           </div>
-          <div class="field">
-            <label>6. வழங்கும் தேதி <span class="req">*</span></label>
-            <input type="date" id="paymentDate">
-          </div>
         </div>
         <div class="field-row">
           <div class="field">
-            <label>7. பில் செட் நம்பர் <span class="req">*</span></label>
+            <label>6. பில் செட் நம்பர் <span class="req">*</span></label>
             <select id="billSetNo" onchange="checkBillSetFull()">
               <option value="">-- தேர்ந்தெடுக்கவும் --</option>
             </select>
@@ -1237,8 +1233,9 @@
               <th class="ctr">Voucher No</th>
               <th>இதழ் பெயர்</th>
               <th class="num">தொகை (₹)</th>
-              <th class="ctr">வழங்கிய தேதி</th>
+              <th class="ctr">பில் பாஸ் தேதி</th>
               <th>Bank Transaction No</th>
+              <th>வழங்கும் தேதி (ECS) *</th>
             </tr></thead>
             <tbody id="transactionTableBody"></tbody>
           </table>
@@ -2616,7 +2613,6 @@
       document.getElementById('paymentBtn').style.display = 'none';
       document.getElementById('alreadyPaidBanner').style.display = 'none';
       document.getElementById('excessWarning').style.display    = 'none'; document.getElementById('priceInfoCard').style.display = 'none';
-      document.getElementById('paymentDate').value = '';
       document.getElementById('remarks').value = '';
       document.getElementById('billSetNo').value = '';
     }
@@ -3625,20 +3621,11 @@
       const payAmount = requestedAmtForPay > 0 ? Math.min(netPayable, requestedAmtForPay) : netPayable;
       document.getElementById('amountNowPaid').value = Math.round(payAmount);
 
-      // ✅ வழங்கும் தேதி — இன்றைய தேதி தானாக நிரப்பு (editable)
-      const todayEl = document.getElementById('paymentDate');
-      if (!todayEl.value) {
-        const today = new Date();
-        const yyyy  = today.getFullYear();
-        const mm    = String(today.getMonth() + 1).padStart(2, '0');
-        const dd    = String(today.getDate()).padStart(2, '0');
-        todayEl.value = yyyy + '-' + mm + '-' + dd;
-      }
-
       // ⚠️ Net Payable vs Requested Amount — எச்சரிக்கை / தகவல்
       const requestedAmt = currentMagazineData.requestedAmt || 0;
       const warnEl = document.getElementById('excessWarning');
-      if (requestedAmt > 0 && netPayable > requestedAmt) {
+      const diff = Math.round((netPayable - requestedAmt) * 100) / 100;   // ₹1-க்குக் குறைவான வித்தியாசம் காட்ட வேண்டாம்
+      if (requestedAmt > 0 && diff >= 1) {
         // 🔴 கூடுதல்
         const excess = (netPayable - requestedAmt).toLocaleString('en-IN', { minimumFractionDigits: 2 });
         warnEl.style.cssText = 'display:block; margin-top:14px; background:#fdecea; border:2px solid #e74c3c; border-radius:10px; padding:14px 18px; font-size:14px; font-weight:600; color:#a32020;';
@@ -3646,7 +3633,7 @@
           '⚠️ எச்சரிக்கை: நிகரத் தொகை (₹ ' + netPayable.toLocaleString('en-IN', { minimumFractionDigits:2 }) +
           ') கோரிய தொகையை (₹ ' + requestedAmt.toLocaleString('en-IN', { minimumFractionDigits:2 }) +
           ') விட <strong>₹ ' + excess + ' கூடுதல்</strong> ஆக உள்ளது!';
-      } else if (requestedAmt > 0 && netPayable < requestedAmt) {
+      } else if (requestedAmt > 0 && diff <= -1) {
         // 🔵 குறைவு
         const short = (requestedAmt - netPayable).toLocaleString('en-IN', { minimumFractionDigits: 2 });
         warnEl.style.cssText = 'display:block; margin-top:14px; background:#eef2ff; border:2px solid #5b8dee; border-radius:10px; padding:14px 18px; font-size:14px; font-weight:600; color:#1a3d8f;';
@@ -3712,11 +3699,9 @@
 
       // ✅ கட்டாய விவரங்கள் — தொகை, தேதி, Bill Set No மூன்றும் நிரப்பப்பட வேண்டும்
       const _chkAmt  = Math.round(parseFloat(document.getElementById('amountNowPaid').value) || 0);
-      const _chkDate = document.getElementById('paymentDate').value;
       const _chkSet  = document.getElementById('billSetNo').value;
       const _missing = [];
       if (!(_chkAmt > 0)) _missing.push('இப்போது வழங்கும் தொகை');
-      if (!_chkDate)      _missing.push('வழங்கும் தேதி');
       if (!_chkSet)       _missing.push('பில் செட் நம்பர்');
       if (_missing.length) {
         setStatus('paymentStatus', 'error', '❌ கீழ்க்கண்ட விவரங்களை நிரப்பவும்: ' + _missing.join(', '));
@@ -3739,7 +3724,6 @@
         magazine, quarter, nonSupply, part: currentPart,
         netPayable: netPayable,
         amountNowPaid: Math.round(parseFloat(document.getElementById('amountNowPaid').value) || 0),
-        paymentDate: document.getElementById('paymentDate').value,
         remarks: document.getElementById('remarks').value.trim(),
         billSetNo: document.getElementById('billSetNo').value,
       };
@@ -3761,7 +3745,6 @@
           document.getElementById('alreadyPaidBanner').style.display = 'none';
           document.getElementById('excessWarning').style.display    = 'none'; document.getElementById('priceInfoCard').style.display = 'none';
           document.getElementById('amountNowPaid').value = '';
-          document.getElementById('paymentDate').value = '';
           document.getElementById('remarks').value = '';
           document.getElementById('billSetNo').value = '';
           { const _bw = document.getElementById('billSetWarn'); if (_bw) _bw.style.display = 'none'; }
@@ -3902,6 +3885,22 @@
     function _fmtAmt(n) { return Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 }); }
     function _distinct(a) { return Array.from(new Set(a.filter(Boolean))); }
 
+    // ─── வழங்கும் தேதி: முதலில் உள்ளிடும் தேதி கீழே காலியாக உள்ளவற்றில் தானாக நிரம்பும் ───
+    function _todayIso() {
+      const d = new Date();
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
+    function _transDateBox() {
+      return '<input type="date" class="transDate" max="' + _todayIso() + '" onchange="fillTransDates(this)">';
+    }
+    function fillTransDates(src) {
+      delete src.dataset.auto;   // கையால் உள்ளிட்டது
+      const all = Array.from(document.querySelectorAll('.transDate'));
+      all.slice(all.indexOf(src) + 1).forEach(el => {
+        if (!el.value || el.dataset.auto) { el.value = src.value; el.dataset.auto = '1'; }
+      });
+    }
+
     async function loadTransactionEntries() {
       const quarter = QSel.csv('transQuarterFilter');
       setStatus('transStatus', 'loading', '<span class="spinner dark"></span> பதிவுகள் ஏற்றப்படுகின்றன...');
@@ -3913,7 +3912,7 @@
         const tbody = document.getElementById('transactionTableBody');
         tbody.innerHTML = '';
         if (groups.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:24px;color:var(--muted);">இந்த காலாண்டில் Payment Date பதிவு செய்யப்பட்ட இதழ்கள் இல்லை.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--muted);">இந்த காலாண்டில் Payment Date பதிவு செய்யப்பட்ட இதழ்கள் இல்லை.</td></tr>';
           clearStatus('transStatus'); return;
         }
         let total = 0, warnCnt = 0;
@@ -3930,14 +3929,18 @@
               '<td>' + _ccEsc(it.magazine) + '</td>' +
               '<td class="num">₹ ' + _fmtAmt(it.amountPaid) + '</td>' +
               '<td class="ctr">' + _ccEsc(it.paymentDate) + '</td>' +
-              '<td><input type="text" class="transInput" data-rows="' + rowsAttr + '" placeholder="Transaction No உள்ளிடவும்"></td>';
-            tbody.appendChild(tr);
-            return;
+              '<td><input type="text" class="transInput" data-rows="' + rowsAttr + '" placeholder="Transaction No உள்ளிடவும்"></td>' +
+            '<td>' + _transDateBox() + '</td>';
+          tr.querySelector('.transInput').dataset.name = it.magazine;
+          tr.querySelector('.transInput').dataset.amt = it.amountPaid;
+          tr.querySelector('.transInput').dataset.passed = it.paymentDate;
+          tbody.appendChild(tr);
+          return;
           }
           // ── குழு: தலைப்பு ──
           const head = document.createElement('tr');
           head.className = 'grp-head';
-          head.innerHTML = '<td colspan="5">🏢 ' + _ccEsc(g.vendorName) +
+          head.innerHTML = '<td colspan="6">🏢 ' + _ccEsc(g.vendorName) +
             '<span class="grp-code">Code: ' + _ccEsc(g.code) + ' · ' + _ccEsc(g.quarter) + ' · ' + g.items.length + ' இதழ்கள்</span>' +
             (g.billSetNo ? '<span class="grp-set">Set ' + _ccEsc(g.billSetNo) + '</span>' : '') + '</td>';
           tbody.appendChild(head);
@@ -3949,7 +3952,7 @@
               '<td class="ctr">' + _ccEsc(it.voucherNo || '—') + '</td>' +
               '<td>' + _ccEsc(it.magazine) + '</td>' +
               '<td class="num">₹ ' + _fmtAmt(it.amountPaid) + '</td>' +
-              '<td class="ctr">' + _ccEsc(it.paymentDate) + '</td><td></td>';
+              '<td class="ctr">' + _ccEsc(it.paymentDate) + '</td><td></td><td></td>';
             tbody.appendChild(tr);
           });
           // ── குழு: மொத்தம் + ஒரே Transaction No பெட்டி ──
@@ -3959,12 +3962,17 @@
           tot.innerHTML =
             '<td colspan="2" style="text-align:right;">மொத்தம் <span class="grp-break">(' + _ccEsc(brk) + ')</span></td>' +
             '<td class="num">₹ ' + _fmtAmt(g.total) + '</td><td></td>' +
-            '<td><input type="text" class="transInput" data-rows="' + rowsAttr + '" placeholder="குழுவுக்கு ஒரே Transaction No"></td>';
-          tbody.appendChild(tot);
+            '<td><input type="text" class="transInput" data-rows="' + rowsAttr + '" placeholder="குழுவுக்கு ஒரே Transaction No"></td>' +
+          '<td>' + _transDateBox() + '</td>';
+          const gin = tot.querySelector('.transInput');
+        gin.dataset.name = g.vendorName + ' (' + g.items.length + ' இதழ்கள்)';
+        gin.dataset.amt = g.total;
+        gin.dataset.passed = g.items[0].paymentDate;
+        tbody.appendChild(tot);
           if (hasWarn) {
             const w = document.createElement('tr');
             w.className = 'grp-warn';
-            w.innerHTML = '<td colspan="5">⚠️ இதே நிறுவனத்தின் <b>' + g.pending.map(_ccEsc).join(', ') +
+            w.innerHTML = '<td colspan="6">⚠️ இதே நிறுவனத்தின் <b>' + g.pending.map(_ccEsc).join(', ') +
               '</b> இதழுக்கு இன்னும் தொகை வழங்கப்படவில்லை. அது பின்னர் தனியாகவே பதிவாகும் (எச்சரிக்கை மட்டும் — இப்போதே Transaction No பதிவு செய்யலாம்).</td>';
             tbody.appendChild(w);
           }
@@ -3979,19 +3987,36 @@
 
     async function saveAllTransactions() {
       const btn = document.getElementById('saveTransactionBtn');
-      showLoading(btn, 'சேமிக்கிறது...');
-      const updates = [];
-      document.querySelectorAll('.transInput:not(:disabled)').forEach(input => {
+      const updates = [], cards = [], noDate = [];
+      let fyMoved = 0;
+      const fyOf = (y, m) => (m >= 4 ? y : y - 1);
+      document.querySelectorAll('#transactionTableBody .transInput:not(:disabled)').forEach(input => {
         const tx = input.value.trim();
+        if (!tx) return;
+        const iso = input.closest('tr').querySelector('.transDate').value;
+        if (!iso) { noDate.push(input.dataset.name); return; }
+        const [y, m, d] = iso.split('-').map(Number);
+        const passed = String(input.dataset.passed || '').split('-').map(Number);   // dd-mm-yyyy
+        const moved = passed.length === 3 && fyOf(y, m) !== fyOf(passed[2], passed[1]);
+        if (moved) fyMoved++;
+        cards.push('<div class="cc-row"><span>' + _ccEsc(input.dataset.name) + '<br>₹ ' + _fmtAmt(Number(input.dataset.amt)) +
+          '</span><b>' + _ccEsc(tx) + '<br>' + String(d).padStart(2, '0') + '-' + String(m).padStart(2, '0') + '-' + y +
+          (moved ? ' ⚠️ நிதியாண்டு மாறுகிறது' : '') + '</b></div>');
         (input.dataset.rows || '').split(',').forEach(r => {
           const row = parseInt(r);
-          if (row) updates.push({ row, transactionNo: tx });   // குழுவின் ஒவ்வொரு இதழுக்கும் ஒரே Transaction No
+          if (row) updates.push({ row, transactionNo: tx, paymentDate: iso });   // குழுவின் ஒவ்வொரு இதழுக்கும் ஒரே எண் + தேதி
         });
       });
-      if (updates.length === 0) {
-        setStatus('transStatus', 'loading', 'சேமிக்க எதுவும் இல்லை');
-        hideLoading(btn); return;
-      }
+      if (noDate.length) { setStatus('transStatus', 'error', '❌ வழங்கும் தேதி உள்ளிடவும்: ' + _ccEsc(noDate.join(', '))); return; }
+      if (updates.length === 0) { setStatus('transStatus', 'error', '❗ Transaction No உள்ளிடவும்'); return; }
+      const ok = await showConfirmCard({
+        icon: '🏦', title: 'உறுதிப்படுத்தவும்', subtitle: cards.length + ' Transaction — எண்ணும் வழங்கும் தேதியும் சரியா?', wide: true,
+        html: '<div class="cc-list">' + cards.join('') + '</div>' +
+          (fyMoved ? '<div class="cc-ask">⚠️ ' + fyMoved + ' பதிவு பில் பாஸ் செய்த நிதியாண்டிலிருந்து வேறு நிதியாண்டுக்கு நகரும். Voucher எண்ணைச் சரிபார்க்கவும்.</div>' : ''),
+        buttons: [{ label: '✏️ திருத்த', value: false, style: 'ghost' }, { label: '✅ சேமி', value: true, style: 'primary' }]
+      });
+      if (!ok) return;
+      showLoading(btn, 'சேமிக்கிறது...');
       try {
         const result = await new Promise((res, rej) => {
           google.script.run.withSuccessHandler(res).withFailureHandler(rej).saveTransactionNumbers(updates);
@@ -4042,7 +4067,7 @@
             '<td class="num">' + amtCell + '</td>' +
             '<td>' + _ccEsc(_distinct(g.items.map(it => it.transactionNo)).join(', ')) + '</td>' +
             '<td class="ctr">' + _ccEsc(_distinct(g.items.map(it => it.paymentDate)).join(', ')) + '</td>' +
-            '<td>' + _ccEsc(g.email) + '</td>';
+            '<td>' + _ccEsc(g.email) + '<br>' + _mailPdfLink(g.rows[0]) + '</td>';
           tbody.appendChild(tr);
         });
 
@@ -4063,6 +4088,10 @@
       } finally { loadSentMails(); }
     }
 
+    function _mailPdfLink(id) {
+      return '<a href="/api/mail/pdf/' + id + '?dl=1" download style="white-space:nowrap;color:var(--blue);font-weight:700;">📥 PDF</a>';
+    }
+
     // ─── அனுப்பப்பட்ட மெயில்கள் பட்டியல் (DB-யில் இருந்து) ───
     async function loadSentMails() {
       const box = document.getElementById('emailSentList');
@@ -4074,11 +4103,11 @@
         if (!d.success) { box.textContent = '❌ பட்டியலை ஏற்ற முடியவில்லை.'; return; }
         if (!d.groups.length) { box.textContent = 'இதுவரை மெயில் எதுவும் அனுப்பப்படவில்லை.'; return; }
         box.innerHTML = '<div class="data-table-wrap"><table class="data-table"><thead><tr>' +
-          '<th>அனுப்பிய நேரம்</th><th>இதழ் / Vendor</th><th>பெறுநர்</th><th class="num">தொகை (₹)</th><th>Brevo Message ID</th></tr></thead><tbody>' +
+          '<th>அனுப்பிய நேரம்</th><th>இதழ் / Vendor</th><th>பெறுநர்</th><th class="num">தொகை (₹)</th><th>Brevo Message ID</th><th>PDF</th></tr></thead><tbody>' +
           d.groups.map(g => '<tr><td>' + _ccEsc(g.sentAt || '—') + '</td>' +
             '<td>✅ ' + _ccEsc(g.label) + '<div style="font-size:11px;color:var(--muted);">' + _ccEsc(g.quarter) + '</div></td>' +
             '<td>' + _ccEsc(g.to || '—') + '</td><td class="num">₹ ' + _fmtAmt(g.total) + '</td>' +
-            '<td style="font-size:11px;word-break:break-all;">' + _ccEsc(g.messageId || (d.provider === 'brevo' ? '—' : 'SMTP')) + '</td></tr>').join('') +
+            '<td style="font-size:11px;word-break:break-all;">' + _ccEsc(g.messageId || (d.provider === 'brevo' ? '—' : 'SMTP')) + '</td><td>' + _mailPdfLink(g.id) + '</td></tr>').join('') +
           '</tbody></table></div>';
       } catch (e) { box.textContent = '❌ பட்டியலை ஏற்ற முடியவில்லை.'; }
     }

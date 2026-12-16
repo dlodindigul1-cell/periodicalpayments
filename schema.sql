@@ -125,3 +125,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_payments_mag_qtr_part ON payments (magazine
 --   ஒத்திசைவு key = NAME OF THE MAGAZINE (B) + Quarter details (U) + PART (W)
 -- =====================================================================
 ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS part INTEGER NOT NULL DEFAULT 1;
+
+-- பில் பாஸ் செய்த நாள் (payment_date = வங்கி ECS வழங்கிய தேதி)
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS bill_pass_date DATE;
