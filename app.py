@@ -2108,10 +2108,16 @@ def api_save_payment_processing():
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT issue_price, months FROM payments WHERE magazine=%s AND quarter=%s AND part=%s", (magazine, quarter, part))
+            cur.execute("SELECT issue_price, months, bill_set_no FROM payments WHERE magazine=%s AND quarter=%s AND part=%s", (magazine, quarter, part))
             row = cur.fetchone()
             if not row:
                 return jsonify({"success": False, "message": "Record not found in PAYMENTS"}), 404
+            set_no = str(bill_set_no).strip()
+            # ஒரே நேரத்தில் இரு கணினிகளில் சேமித்தாலும் 10-ஐத் தாண்டாதபடி பூட்டு (commit வரை)
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"billset|{quarter}|{set_no}",))
+            if set_no in _full_bill_sets(cur, quarter, magazine, part) and set_no != (row["bill_set_no"] or "").strip():
+                return jsonify({"success": False, "message":
+                    f"Set {set_no}-ல் ({quarter}) {VOUCHER_MAX_ROWS} இதழ்கள் முடிவுற்றன. வேறு Set தேர்ந்தெடுக்கவும்."}), 400
             issue_price = float(row["issue_price"] or 0)
             deduction = issue_price * non_supply
 
@@ -2196,8 +2202,17 @@ def api_save_payment_processing():
                     fresh["requested_amt"], deduction, amount_now_paid, quarter, part,
                 ),
             )
+            # இந்தப் பதிவுடன் Set நிரம்பியதா? — அடுத்த காலி Set எண்
+            set_full = None
+            full = _full_bill_sets(cur, quarter)
+            if set_no in full and set_no != (row["bill_set_no"] or "").strip():
+                cur_no = q_int(set_no)
+                free = [n for n in range(1, 26) if str(n) not in full]
+                nxt = next((n for n in free if n > cur_no), free[0] if free else None)
+                set_full = {"set": set_no, "quarter": quarter, "max": VOUCHER_MAX_ROWS, "next": nxt}
             conn.commit()
-        return jsonify({"success": True, "message": "Payment Processed & Voucher Generated Successfully!"})
+        return jsonify({"success": True, "message": "Payment Processed & Voucher Generated Successfully!",
+                        "setFull": set_full})
     except Exception as e:  # noqa: BLE001
         conn.rollback()
         return jsonify({"success": False, "message": str(e)}), 500
@@ -4438,6 +4453,18 @@ def api_vouchers_by_set():
         conn.close()
 
 
+def _full_bill_sets(cur, quarter, magazine="", part=1):
+    """Quarter-ல் 10 பட்டியல்கள் முடிவுற்ற Set எண்கள் (தற்போதைய இதழ்/Part-ஐ எண்ணாமல்)."""
+    sql = "SELECT TRIM(bill_set_no) AS s FROM payments WHERE quarter=%s AND TRIM(COALESCE(bill_set_no,''))<>''"
+    params = [quarter]
+    if magazine:
+        sql += " AND NOT (magazine=%s AND part=%s)"
+        params += [magazine, part]
+    sql += " GROUP BY TRIM(bill_set_no) HAVING COUNT(*) >= %s"
+    cur.execute(sql, tuple(params + [VOUCHER_MAX_ROWS]))
+    return [r["s"] for r in cur.fetchall()]
+
+
 @app.route("/api/payments/set-count")
 def api_payment_set_count():
     """தொகை வழங்கும் படிவம்: தேர்ந்த Quarter + Bill Set No-ல் ஏற்கனவே எத்தனை பட்டியல்கள் (இதழ்/Part) உள்ளன.
@@ -4449,8 +4476,16 @@ def api_payment_set_count():
         part = int(request.args.get("part") or 1)
     except ValueError:
         part = 1
-    if not quarter or not set_no:
-        return jsonify({"success": True, "count": 0, "max": VOUCHER_MAX_ROWS})
+    if not quarter:
+        return jsonify({"success": True, "count": 0, "max": VOUCHER_MAX_ROWS, "fullSets": []})
+    if not set_no:
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                full = _full_bill_sets(cur, quarter, magazine, part)
+            return jsonify({"success": True, "max": VOUCHER_MAX_ROWS, "fullSets": full})
+        finally:
+            conn.close()
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -7317,6 +7352,12 @@ def api_fx_update_payment():
             # Voucher No / Bill Set No / மாதங்கள் — அனுப்பப்பட்டால் மட்டுமே மாற்றப்படும்
             voucher_no = ((data.get("voucherNo") or "").strip() or None) if "voucherNo" in data else old["voucher_no"]
             bill_set_no = ((str(data.get("billSetNo") or "")).strip() or None) if "billSetNo" in data else old["bill_set_no"]
+            if bill_set_no and (bill_set_no, new_q) != ((old["bill_set_no"] or "").strip(), old["quarter"]):
+                cur.execute("SELECT COUNT(*) AS n FROM payments WHERE quarter=%s AND TRIM(COALESCE(bill_set_no,''))=%s AND id<>%s",
+                            (new_q, bill_set_no, pid))
+                if cur.fetchone()["n"] >= VOUCHER_MAX_ROWS:
+                    return jsonify({"success": False, "message":
+                        "Set %s-ல் (%s) %d இதழ்கள் முடிவுற்றன. வேறு Set எண் கொடுக்கவும்." % (bill_set_no, new_q, VOUCHER_MAX_ROWS)}), 400
             months_req = None
             if isinstance(data.get("months"), list):
                 months_req = sorted({x for x in (q_int(v) for v in data.get("months")) if 1 <= x <= 3})

@@ -1100,7 +1100,7 @@
         <div class="field-row">
           <div class="field">
             <label>6. பில் செட் நம்பர் <span class="req">*</span></label>
-            <select id="billSetNo" onchange="checkBillSetFull()">
+            <select id="billSetNo" onchange="_nextSet = null; checkBillSetFull()">
               <option value="">-- தேர்ந்தெடுக்கவும் --</option>
             </select>
             <div id="billSetWarn" style="display:none;margin-top:6px;padding:8px 10px;background:#fdecea;border:1px solid #f5b5ae;border-radius:8px;color:#a12622;font-size:12.5px;line-height:1.5;"></div>
@@ -2083,15 +2083,44 @@
     let currentQuarter = "";
     let currentMagazineData = {};
 
+    // ─── Bill Set dropdown: தேர்ந்த Quarter-ல் 10 இதழ்கள் முடிவுற்ற Set-கள் காட்டப்படாது ───
+    let _nextSet = null;      // கார்டில் தேர்வு செய்த அடுத்த Set {quarter, set}
+    let _billSetSeq = 0;
+    function _fillBillSetOptions(fullSets, keep) {
+      const sel = document.getElementById('billSetNo');
+      sel.length = 1;   // "-- தேர்ந்தெடுக்கவும் --" மட்டும்
+      for (let i = 1; i <= 25; i++) {
+        const v = String(i);
+        if (fullSets.includes(v) && v !== keep) continue;
+        sel.add(new Option(v, v));
+      }
+      sel.value = keep;
+    }
+    async function refreshBillSets(saved) {
+      const quarter = document.getElementById('quarterSelect').value;
+      const seq = ++_billSetSeq;
+      let full = [];
+      if (quarter) {
+        try {
+          const r = await fetch('/api/payments/set-count?' + new URLSearchParams({
+            quarter, magazine: document.getElementById('magazineSelect').value || '',
+            part: (typeof currentPart !== 'undefined' && currentPart) ? currentPart : 1 }));
+          const d = await r.json();
+          if (d.success) full = d.fullSets || [];
+        } catch (e) { /* பட்டியல் கிடைக்காவிட்டால் எல்லா Set-களும் காட்டப்படும்; server தடுக்கும் */ }
+      }
+      if (seq !== _billSetSeq) return;   // இடையில் வேறு தேர்வு
+      let keep = String(saved || '');
+      if (!keep && _nextSet && _nextSet.quarter === quarter && !full.includes(_nextSet.set)) keep = _nextSet.set;
+      _fillBillSetOptions(full, keep);
+      checkBillSetFull();
+    }
+
     // ─── Bill Set No populate ───
     window.addEventListener('DOMContentLoaded', () => {
       const _vd = document.getElementById('vpDate'); if (_vd) _vd.value = new Date().toISOString().slice(0,10);
-      const sel = document.getElementById('billSetNo');
-      for (let i = 1; i <= 25; i++) {
-        const o = document.createElement('option');
-        o.value = i; o.textContent = i;
-        sel.appendChild(o);
-      }
+      _fillBillSetOptions([], '');
+      document.getElementById('quarterSelect').addEventListener('change', () => refreshBillSets());
 
       const qtrInput = document.getElementById('qtrIssues');
       if (qtrInput) qtrInput.addEventListener('input', loadMagazineDetails);
@@ -3562,7 +3591,7 @@
         // ── ஏற்கனவே பதிவு செய்த பில் செட் நம்பரை dropdown-ல் காட்டு (மாற்ற வசதி) ──
         const billSetSel = document.getElementById('billSetNo');
         billSetSel.value = paymentData.billSetNo || '';
-        if (typeof checkBillSetFull === 'function') checkBillSetFull();
+        refreshBillSets(paymentData.billSetNo);
 
         if (paymentData.paymentDate || (!multiPart && isPaid)) {
           const displayDate = paymentData.paymentDate || paidDate || '—';
@@ -3710,8 +3739,8 @@
 
       // ⚠️ தேர்ந்த Set-ல் ஏற்கனவே 10 பட்டியல்கள் இருந்தால் உறுதிப்படுத்தல்
       const _setChk = await checkBillSetFull();
-      if (_setChk.full && !confirm('Set ' + _chkSet + '-ல் ஏற்கனவே ' + _setChk.count + ' பட்டியல்கள் உள்ளன (அதிகபட்சம் ' + _setChk.max + ').\nஇதையும் அதே Set-ல் சேர்த்தால் Payment Voucher PDF உருவாக்க முடியாது.\n\nஅப்படியும் தொடரவா?')) {
-        hideLoading(btn); setStatus('paymentStatus', 'error', '❌ Set ' + _chkSet + ' நிரம்பியுள்ளது — வேறு Set தேர்ந்தெடுக்கவும்.'); return;
+      if (_setChk.full) {
+        hideLoading(btn); setStatus('paymentStatus', 'error', '❌ Set ' + _chkSet + '-ல் ' + _setChk.max + ' இதழ்கள் முடிவுற்றன — வேறு Set தேர்ந்தெடுக்கவும்.'); return;
       }
 
       // ✅ BUG FIX: netPayable JS-லேயே கணக்கிட்டு அனுப்பு
@@ -3753,6 +3782,8 @@
           // இதழ் பட்டியலைப் புதுப்பி (சேமித்த இதழ் 'வழங்கப்பட்டவை' பிரிவுக்குச் செல்லும்)
           if (document.getElementById('quarterSelect').value && LangSel.get('paymentForm')) await loadMagazinesForQuarter();
           setStatus('paymentStatus', 'success', '✅ வெற்றி! ' + result.message);
+          await refreshBillSets();
+          if (result.setFull) await showSetFullCard(result.setFull);
           // குழுவில் மீதமுள்ள இதழ்கள் — பட்டியல் + ஒரே கிளிக்கில் அடுத்ததற்குச் செல்ல
           await showRemainingGroupCard(_savedMag, _savedQtr);
           // இதே இதழில் தொகை வழங்காத அடுத்த Part இருந்தால் அதைத் திறக்க
@@ -3765,6 +3796,21 @@
         setStatus('paymentStatus', 'error', '❌ பிழை: ' + e.message);
       } finally {
         hideLoading(btn);
+      }
+    }
+
+    async function showSetFullCard(f) {
+      const pick = await showConfirmCard({
+        icon: '📦', title: 'Set ' + f.set + ' முடிவுற்றது',
+        subtitle: f.quarter,
+        html: '<div class="cc-ask">இந்த Set No ' + _ccEsc(f.set) + '-ல் ' + f.max + ' இதழ்கள் முடிவுற்றன.<br>' +
+          (f.next ? 'அடுத்த இதழுக்கு அடுத்த செட் நம்பரான <b>' + f.next + '</b> தேர்வு செய்யவும்.' : 'காலியான Set எண் எதுவும் இல்லை.') + '</div>',
+        buttons: f.next ? [{ label: '✅ Set ' + f.next + ' தேர்வு செய்', value: true, style: 'primary' }]
+                        : [{ label: 'சரி', value: false, style: 'primary' }]
+      });
+      if (pick && f.next) {
+        _nextSet = { quarter: f.quarter, set: String(f.next) };
+        await refreshBillSets();
       }
     }
 
