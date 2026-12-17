@@ -1192,6 +1192,15 @@
         </div>
       </div>
       <div class="card">
+        <div class="card-title">இதழ் பெயர் மூலம் மீண்டும் அனுப்ப</div>
+        <div class="field">
+          <label>இதழ் (மெயில் அனுப்பியவை மட்டும்)</label>
+          <select id="mrMag"><option value="">-- இதழைத் தேர்ந்தெடுக்கவும் --</option></select>
+        </div>
+        <button class="btn-primary" onclick="mailResetOne()">♻️ மீண்டும் அனுப்ப ஏற்பாடு செய்</button>
+        <div id="mrOneResult" style="margin-top:14px;"></div>
+      </div>
+      <div class="card">
         <div class="card-title">Voucher எண் வரம்பு</div>
         <div class="field-row">
           <div class="field"><label>From Voucher No</label><input type="number" id="mrFrom" value="436"></div>
@@ -2790,7 +2799,45 @@
     function showMailResetScreen() {
       hideAll();
       document.getElementById('mailResetScreen').style.display = 'block';
+      document.getElementById('mrOneResult').innerHTML = '';
+      loadMailSentList();
       window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    async function loadMailSentList() {
+      const sel = document.getElementById('mrMag');
+      sel.innerHTML = '<option value="">⏳ ஏற்றப்படுகிறது...</option>';
+      try {
+        const d = await (await fetch('/api/admin/mail-sent-list')).json();
+        if (!d.success) throw new Error(d.message || 'பிழை');
+        sel.innerHTML = '';
+        sel.add(new Option(d.rows.length ? '-- இதழைத் தேர்ந்தெடுக்கவும் --' : 'மெயில் அனுப்பிய பதிவுகள் இல்லை', ''));
+        d.rows.forEach(x => sel.add(new Option(x.magazine + ' · ' + x.quarter +
+          (x.voucherNo ? ' · Voucher ' + x.voucherNo : '') + (x.sentAt ? ' · அனுப்பியது ' + x.sentAt : ''), x.id)));
+      } catch (e) { sel.innerHTML = '<option value="">❌ பட்டியல் ஏற்ற முடியவில்லை</option>'; }
+    }
+    async function mailResetOne() {
+      const id = document.getElementById('mrMag').value;
+      const box = document.getElementById('mrOneResult');
+      const fail = m => { box.innerHTML = '<div style="color:#a32020;">❌ ' + _ccEsc(m) + '</div>'; };
+      if (!id) { fail('இதழைத் தேர்ந்தெடுக்கவும்'); return; }
+      const call = async dry => (await fetch('/api/admin/mail-reset-one', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: id, dryRun: dry }) })).json();
+      try {
+        const p = await call(true);
+        if (!p.success) { fail(p.message || 'பிழை'); return; }
+        const ok = await showConfirmCard({
+          icon: '🔁', title: 'மீண்டும் அனுப்ப ஏற்பாடு செய்யவா?', wide: true,
+          subtitle: p.names.length > 1 ? 'இவை ஒரே மெயிலில் சென்றவை — சேர்ந்தே மீட்டமைக்கப்படும்' : '',
+          html: '<div class="cc-list">' + p.names.map(n => '<div class="cc-row"><span>' + _ccEsc(n) + '</span></div>').join('') + '</div>',
+          buttons: [{ label: 'ரத்து', value: false, style: 'ghost' }, { label: '✅ ஆம்', value: true, style: 'primary' }]
+        });
+        if (!ok) return;
+        const d = await call(false);
+        if (!d.success) { fail(d.message || 'பிழை'); return; }
+        box.innerHTML = '<div style="color:#1a6630; margin-bottom:10px;">✅ ' + _ccEsc(d.names.join(', ')) +
+          ' — மீண்டும் அனுப்பத் தயார்.</div><button class="btn-secondary" onclick="showMailSendingForm()">✉️ மெயில் அனுப்பும் திரைக்குச் செல்</button>';
+        loadMailSentList();
+      } catch (e) { fail(e.message); }
     }
     async function mailResetRun(dry) {
       const from = document.getElementById('mrFrom').value, to = document.getElementById('mrTo').value, fy = document.getElementById('mrFy').value;

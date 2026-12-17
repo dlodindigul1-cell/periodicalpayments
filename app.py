@@ -5701,6 +5701,63 @@ def api_admin_mail_reset_range():
         conn.close()
 
 
+@app.route("/api/admin/mail-sent-list")
+def api_admin_mail_sent_list():
+    """மெயில் அனுப்பியதாகப் பதிவான பதிவுகள் மட்டும் (இதழ் பெயர் dropdown-க்கு)."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, magazine, part, months, quarter, voucher_no, mail_sent_at "
+                        "FROM payments WHERE mail_sent=TRUE")
+            rows = cur.fetchall()
+        rows.sort(key=lambda r: (r["magazine"] or "", r["quarter"] or "", r["part"] or 1))
+        return jsonify({"success": True, "rows": [
+            {"id": r["id"], "magazine": row_label(r), "quarter": r["quarter"] or "",
+             "voucherNo": r["voucher_no"] or "",
+             "sentAt": fmt_ist(r["mail_sent_at"]) if r["mail_sent_at"] else ""}
+            for r in rows]})
+    finally:
+        conn.close()
+
+
+@app.route("/api/admin/mail-reset-one", methods=["POST"])
+def api_admin_mail_reset_one():
+    """ஒரு இதழின் 'மெயில் அனுப்பப்பட்டது' நிலையை மீட்டமைக்கும். அதே மெயிலில் (அதே pdf_url) சென்ற
+    இதழ்கள் அனைத்தும் சேர்ந்தே மீட்டமைக்கப்படும். dryRun=true → பட்டியல் மட்டும்."""
+    data = request.get_json(force=True) or {}
+    pid = q_int(data.get("id"), 0)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pdf_url FROM payments WHERE id=%s AND mail_sent=TRUE", (pid,))
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"success": False, "message": "இந்தப் பதிவு 'மெயில் அனுப்பப்பட்டது' நிலையில் இல்லை."}), 404
+            sql = ("SELECT id, magazine, part, months, quarter, transaction_no, payment_date "
+                   "FROM payments WHERE mail_sent=TRUE AND ")
+            if row["pdf_url"]:
+                cur.execute(sql + "pdf_url=%s", (row["pdf_url"],))
+            else:
+                cur.execute(sql + "id=%s", (pid,))
+            members = cur.fetchall()
+            names = [row_label(m) for m in members]
+            no_txn = [row_label(m) for m in members
+                      if not (m["transaction_no"] or "").strip() or not m["payment_date"]]
+            if no_txn:
+                return jsonify({"success": False, "message":
+                                "Transaction No / தேதி இல்லாததால் மீண்டும் அனுப்ப இயலாது: " + ", ".join(no_txn)}), 400
+            if not data.get("dryRun"):
+                cur.execute("UPDATE payments SET mail_sent=FALSE, pdf_url=NULL, updated_at=now() WHERE id = ANY(%s)",
+                            ([m["id"] for m in members],))
+                conn.commit()
+        return jsonify({"success": True, "names": names})
+    except Exception as e:  # noqa: BLE001
+        conn.rollback()
+        return jsonify({"success": False, "message": str(e)}), 500
+    finally:
+        conn.close()
+
+
 @app.route("/api/mail/pdf/<int:payment_id>")
 def api_mail_pdf(payment_id):
     """Drive-ல் சேமிக்காமல், தேவைப்படும்போது PDF-ஐ மீண்டும் உருவாக்கி காட்டும்/பதிவிறக்கும்.
