@@ -4280,13 +4280,7 @@
       document.getElementById('sendEmailBtn').disabled = true;
     }
     function mailPdfSeen(i) {
-      const x = _mailPdf.items[i]; if (!x) return;
-      x.seen = true;
       document.getElementById('mailPdfSeen' + i).textContent = '✅ பார்த்தாகிவிட்டது';
-      if (_mailPdf.items.every(y => y.seen)) {
-        document.getElementById('sendEmailBtn').disabled = false;
-        setStatus('emailStatus', 'success', '✅ PDF சரியாக இருந்தால் "மெயில் + PDF அனுப்பு" அழுத்தவும்.');
-      }
     }
     async function prepareMailPdfs() {
       const boxes = Array.from(document.querySelectorAll('.mailCheck:checked'));
@@ -4305,11 +4299,12 @@
         }
         if (run !== _mailPdf.run || key !== _mailSelKey()) return;   // இடையில் தேர்வு மாறியது
         _mailPdf.items = items;
+        document.getElementById('sendEmailBtn').disabled = false;   // PDF தயாரானதும் அனுப்பலாம் — பார்ப்பது கட்டாயமில்லை
         document.getElementById('mailPdfPreview').innerHTML = items.map((x, i) =>
           '<div style="margin-top:8px;padding:10px 14px;border:1px solid #c8a84b;border-radius:10px;">📄 <b>' + _ccEsc(x.name) +
           '</b> &nbsp; <a href="' + x.url + '" target="_blank" onclick="mailPdfSeen(' + i + ')" style="color:var(--blue);font-weight:700;">👁️ PDF பார்</a>' +
           ' &nbsp; <span id="mailPdfSeen' + i + '"></span></div>').join('');
-        setStatus('emailStatus', 'success', '✅ PDF தயார். ஒவ்வொரு PDF-ஐயும் "PDF பார்" அழுத்திப் பார்த்த பிறகு அனுப்பு பட்டன் திறக்கும்.');
+        setStatus('emailStatus', 'success', '✅ PDF தயார். விரும்பினால் "PDF பார்" அழுத்திச் சரிபார்த்து, "மெயில் + PDF அனுப்பு" அழுத்தவும்.');
       } catch (e) {
         setStatus('emailStatus', 'error', '❌ ' + e.message);
       } finally { btn.disabled = false; }
