@@ -7310,7 +7310,7 @@ def api_fx_payments():
             month_tick = uses_month_tick(mg["periodicity"] if mg else "")
             cur.execute(
                 "SELECT id, magazine, quarter, part, months, invoice_no, invoice_date, requested_amt, paid_amt, "
-                "       payment_date, transaction_no, voucher_no, bill_set_no FROM payments "
+                "       payment_date, transaction_no, voucher_no, bill_set_no, issue_price, subscriptions, qtr_issues FROM payments "
                 "WHERE magazine=%s ORDER BY quarter, part", (magazine,))
             db_rows = cur.fetchall()
             rows = []
@@ -7324,6 +7324,9 @@ def api_fx_payments():
                     "partial": parse_months(r["months"]) != [1, 2, 3],
                     "months": parse_months(r["months"]), "monthNames": quarter_month_names(r["quarter"]),
                     "monthTick": month_tick, "usedByOthers": used_others,
+                    "issuePrice": float(r["issue_price"] or 0), "subscriptions": q_int(r["subscriptions"]),
+                    "qtrIssues": q_int(r["qtr_issues"]),
+                    "isPaid": bool(r["payment_date"] is not None or float(r["paid_amt"] or 0) > 0),
                     "invoiceNo": r["invoice_no"] or "",
                     "invoiceDate": r["invoice_date"].isoformat() if r["invoice_date"] else "",
                     "requestedAmt": float(r["requested_amt"] or 0), "paidAmt": float(r["paid_amt"] or 0),
@@ -7332,6 +7335,177 @@ def api_fx_payments():
                     "billSetNo": (r["bill_set_no"] or "").strip(),
                 })
         return jsonify({"success": True, "rows": rows})
+    finally:
+        conn.close()
+
+
+@app.route("/api/admin/data-fix/fix-months", methods=["POST"])
+def api_fx_fix_months():
+    """மாதங்களை மட்டும் திருத்து (எ.கா. 3 மாதம் -> 2 மாதம் / 1 மாதம்).
+    body: {id, months:[1..3]}
+    - தொகை (Paid / Requested), Voucher, Txn, Set, QTR Issues எதுவும் தொடப்படாது (தொகை வழங்கிய பதிவுக்கு).
+    - தொகை வழங்காத பதிவு எனில் மட்டும் QTR Issues மாத விகிதப்படி சரிசெய்யப்படும்.
+    - மற்ற Part-களில் உள்ள மாதங்களைத் தேர்ந்தெடுக்க முடியாது."""
+    data = request.get_json(force=True) or {}
+    try:
+        pid = int(data.get("id") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    months = sorted({x for x in (q_int(v) for v in (data.get("months") or [])) if 1 <= x <= 3})
+    if not months:
+        return jsonify({"success": False, "message": "குறைந்தது ஒரு மாதத்தைத் தேர்ந்தெடுக்கவும்."}), 400
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM payments WHERE id=%s", (pid,))
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"success": False, "message": "பதிவு கிடைக்கவில்லை."}), 404
+            mag, q = row["magazine"], row["quarter"]
+            if not uses_month_tick(periodicity_for(cur, mag, q)):
+                return jsonify({"success": False, "message": "இந்த இதழ் வகைக்கு மாத வாரியாகப் பிரிக்கும் வசதி இல்லை."}), 400
+            old_months = parse_months(row["months"])
+            if months == old_months:
+                return jsonify({"success": False, "message": "மாதங்கள் மாறவில்லை."}), 400
+            cur.execute("SELECT months FROM payments WHERE magazine=%s AND quarter=%s AND id<>%s", (mag, q, pid))
+            used = set()
+            for o in cur.fetchall():
+                used |= set(parse_months(o["months"]))
+            names = quarter_month_names(q)
+            overlap = sorted(used & set(months))
+            if overlap:
+                return jsonify({"success": False, "message":
+                                "இந்த மாதங்கள் (%s) ஏற்கனவே மற்றொரு Part-ல் உள்ளன." % ", ".join(names[x - 1] for x in overlap)}), 409
+            months_db = None if months == [1, 2, 3] else ",".join(str(x) for x in months)
+            is_paid = row["payment_date"] is not None or float(row["paid_amt"] or 0) > 0
+            cur.execute("UPDATE payments SET months=%s, updated_at=now() WHERE id=%s", (months_db, pid))
+            note = " (வழங்கிய தொகை மாறவில்லை.)"
+            if not is_paid:
+                qi = max(1, round(q_int(row["qtr_issues"]) * len(months) / max(len(old_months), 1)))
+                price, libs = float(row["issue_price"] or 0), q_int(row["subscriptions"])
+                cost = price * libs * qi
+                cur.execute("UPDATE payments SET qtr_issues=%s, total_issues=%s, actual_cost=%s, "
+                            "net_payable=%s - deduction WHERE id=%s", (qi, libs * qi, cost, cost, pid))
+                note = " QTR Issues %d ஆகச் சரிசெய்யப்பட்டது." % qi
+            changed = rebalance_non_supply(cur, mag, q)
+            _fx_log(cur, "fix_months", {"id": pid, "magazine": mag, "quarter": q,
+                                        "old": row["months"], "new": months_db, "paid_amt": row["paid_amt"]})
+        conn.commit()
+        return jsonify({"success": True, "message": "'%s' (%s) Part %d: %s → %s.%s" % (
+            mag, q, row["part"], month_span_text(q, row["months"]), month_span_text(q, months_db), note)})
+    except Exception as e:  # noqa: BLE001
+        conn.rollback()
+        return jsonify({"success": False, "message": str(e)}), 500
+    finally:
+        conn.close()
+
+
+@app.route("/api/admin/data-fix/add-part-invoice", methods=["POST"])
+def api_fx_add_part_invoice():
+    """'முழுமையாக வந்துவிட்டது' எனத் தவறாகப் பதிவான இதழ் உண்மையில் சில மாதங்கள் மட்டுமே வந்திருந்தால்:
+    body: {id, keepMonths:[...], invoiceNo, invoiceDate, qtrIssues, requestedAmt?}
+      1) id பதிவின் மாதங்கள் -> keepMonths (உண்மையில் வந்த மாதங்கள்) ஆகக் குறைக்கப்படும்.
+         தொகை வழங்கிய பதிவு எனில் வழங்கிய தொகை / Voucher / Txn எதுவும் மாறாது.
+      2) அதே இதழ் + அதே Quarter-க்கு, மற்ற Part-களில் இல்லாத குறை மாதங்களுக்கு புதிய Part (இன்வாய்ஸ்) சேர்க்கப்படும்.
+      3) Quarter Non-supply ஒரே முறை மட்டும் கழிவது rebalance_non_supply மூலம் உறுதி செய்யப்படும்."""
+    data = request.get_json(force=True) or {}
+    try:
+        pid = int(data.get("id") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    invoice_no = (data.get("invoiceNo") or "").strip()
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM payments WHERE id=%s", (pid,))
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"success": False, "message": "பதிவு கிடைக்கவில்லை."}), 404
+            mag, q = row["magazine"], row["quarter"]
+            if not uses_month_tick(periodicity_for(cur, mag, q)):
+                return jsonify({"success": False, "message":
+                                "இந்த இதழ் வகைக்கு மாத வாரியாகப் பிரிக்கும் வசதி இல்லை."}), 400
+            try:
+                invoice_date = _fx_date(data.get("invoiceDate"))
+                req_in = data.get("requestedAmt")
+                requested = _fx_amt(req_in, "Requested Amount") if str(req_in or "").strip() else None
+            except ValueError as ve:
+                return jsonify({"success": False, "message": str(ve)}), 400
+            new_qi = q_int(data.get("qtrIssues"))
+            if not invoice_no or not invoice_date:
+                return jsonify({"success": False, "message": "புதிய இன்வாய்ஸின் Invoice No மற்றும் Date அவசியம்."}), 400
+            if new_qi <= 0:
+                return jsonify({"success": False, "message": "QTR Issues 0-க்கு மேல் இருக்க வேண்டும்."}), 400
+
+            old_months = parse_months(row["months"])
+            keep_in = data.get("keepMonths")
+            keep = sorted({x for x in (q_int(v) for v in (keep_in if isinstance(keep_in, list) else old_months)) if 1 <= x <= 3})
+            if not keep or not set(keep) <= set(old_months):
+                return jsonify({"success": False, "message":
+                                "உண்மையில் வந்த மாதங்களில் குறைந்தது ஒன்றைத் தேர்ந்தெடுக்கவும் (இந்தப் பதிவின் மாதங்களுக்குள்)."}), 400
+
+            cur.execute("SELECT part, months FROM payments WHERE magazine=%s AND quarter=%s AND id<>%s", (mag, q, pid))
+            others = cur.fetchall()
+            used_others = set()
+            for o in others:
+                used_others |= set(parse_months(o["months"]))
+            new_months = [m for m in (1, 2, 3) if m not in used_others and m not in keep]
+            if not new_months:
+                return jsonify({"success": False, "message":
+                                "குறை மாதம் எதுவும் இல்லை — இந்த Quarter-ன் எல்லா மாதங்களும் ஏற்கனவே பதிவில் உள்ளன."}), 409
+
+            is_paid = row["payment_date"] is not None or float(row["paid_amt"] or 0) > 0
+            keep_db = None if keep == [1, 2, 3] else ",".join(str(x) for x in keep)
+            note = ""
+            if keep != old_months:
+                cur.execute("UPDATE payments SET months=%s, updated_at=now() WHERE id=%s", (keep_db, pid))
+                if not is_paid:
+                    old_qi = q_int(row["qtr_issues"])
+                    src_qi = max(1, round(old_qi * len(keep) / max(len(old_months), 1)))
+                    price_o, libs_o = float(row["issue_price"] or 0), q_int(row["subscriptions"])
+                    cost_o = price_o * libs_o * src_qi
+                    cur.execute("UPDATE payments SET qtr_issues=%s, total_issues=%s, actual_cost=%s, "
+                                "net_payable=%s - deduction WHERE id=%s",
+                                (src_qi, libs_o * src_qi, cost_o, cost_o, pid))
+                    note = " (தொகை வழங்காத பதிவு — QTR Issues %d ஆகச் சரிசெய்யப்பட்டது.)" % src_qi
+                else:
+                    note = " (தொகை வழங்கப்பட்ட பதிவு — வழங்கிய தொகை மாறவில்லை.)"
+
+            price, libs = float(row["issue_price"] or 0), q_int(row["subscriptions"])
+            total_issues = libs * new_qi
+            cost = price * total_issues
+            if requested is None:
+                requested = cost
+            cur.execute("SELECT COALESCE(MAX(part),0)+1 AS np FROM payments WHERE magazine=%s AND quarter=%s", (mag, q))
+            new_part = cur.fetchone()["np"]
+            cur.execute("SELECT COALESCE(MAX(sno), 0) + 1 AS next_sno FROM payments")
+            next_sno = cur.fetchone()["next_sno"]
+            new_db = None if new_months == [1, 2, 3] else ",".join(str(x) for x in new_months)
+            cur.execute(
+                "INSERT INTO payments (sno, magazine, issue_price, subscriptions, qtr_issues, total_issues, "
+                "actual_cost, non_supply, deduction, net_payable, invoice_no, invoice_date, requested_amt, "
+                "quarter, part, months) VALUES (%s,%s,%s,%s,%s,%s,%s,0,0,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                (next_sno, mag, price, libs, new_qi, total_issues, cost, cost,
+                 invoice_no, invoice_date, requested, q, new_part, new_db))
+            new_id = cur.fetchone()["id"]
+            changed = rebalance_non_supply(cur, mag, q)
+            _fx_log(cur, "add_part_invoice", {
+                "sourceId": pid, "magazine": mag, "quarter": q, "oldMonths": row["months"], "keepMonths": keep_db,
+                "newId": new_id, "newPart": new_part, "newMonths": new_db, "invoice_no": invoice_no,
+                "invoice_date": invoice_date, "requested_amt": requested, "qtr_issues": new_qi,
+                "sourcePaidAmt": row["paid_amt"], "rebalanced": changed})
+        conn.commit()
+        ns_note = (" Non-supply கழிவு Part %s-ல் சமன் செய்யப்பட்டது." % ", ".join(str(x) for x in changed)) if changed else ""
+        return jsonify({"success": True, "newId": new_id, "part": new_part,
+                        "message": "'%s' (%s): Part %d → %s மட்டும். புதிய Part %d (%s) இன்வாய்ஸ் சேர்க்கப்பட்டது.%s%s" % (
+                            mag, q, row["part"], month_span_text(q, keep_db), new_part,
+                            month_span_text(q, new_db), note, ns_note)})
+    except psycopg2.errors.UniqueViolation:
+        conn.rollback()
+        return jsonify({"success": False, "message": "இதே Part வேறொருவரால் இப்போதுதான் பதிவாகியுள்ளது. மீண்டும் முயலவும்."}), 409
+    except Exception as e:  # noqa: BLE001
+        conn.rollback()
+        return jsonify({"success": False, "message": str(e)}), 500
     finally:
         conn.close()
 

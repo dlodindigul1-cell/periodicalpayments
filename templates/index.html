@@ -1611,6 +1611,15 @@
           <div id="voucherListTableWrap" style="display:none;">
             <!-- Stats -->
             <div id="voucherListStats" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:20px;"></div>
+            <!-- இதழ் தேடல் -->
+            <div class="field" style="margin-bottom:12px;">
+              <label for="voucherListSearch">🔍 இதழைத் தேடு (இதழ் பெயர் / Voucher No / Quarter / Set No)</label>
+              <div style="display:flex; gap:8px; align-items:center;">
+                <input type="search" id="voucherListSearch" placeholder="இதழ் பெயரின் ஒரு பகுதியை உள்ளிடவும்..." autocomplete="off" oninput="filterVoucherList()" style="flex:1;">
+                <button type="button" class="btn-secondary" onclick="clearVoucherSearch()">✖ அழி</button>
+              </div>
+              <div id="voucherListSearchInfo" style="font-size:12.5px; color:var(--muted); margin-top:6px;"></div>
+            </div>
             <div class="data-table-wrap">
               <table class="data-table">
                 <thead><tr>
@@ -4888,6 +4897,50 @@
       }
     }
 
+    // ── வவுச்சர் பட்டியல்: தேடல் + காட்சி ──
+    function _vlNorm(v) {
+      return String(v == null ? '' : v).normalize('NFC').replace(/[\u200b-\u200d]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+    }
+    function renderVoucherList() {
+      const all = window._allVoucherRows || [];
+      const qEl = document.getElementById('voucherListSearch');
+      const term = _vlNorm(qEl ? qEl.value : '');
+      const rows = !term ? all : all.filter(r =>
+        _vlNorm(r.magazine).includes(term) || _vlNorm(r.voucherNo).includes(term) ||
+        _vlNorm(r.quarter).includes(term) || _vlNorm(r.setNo).includes(term));
+
+      const totalAmt = rows.reduce((s, r) => s + (r.amountPaid || 0), 0);
+      document.getElementById('voucherListStats').innerHTML = [
+        { icon: '🔖', label: term ? 'பொருந்திய வவுச்சர்கள்' : 'மொத்த வவுச்சர்கள்', value: rows.length },
+        { icon: '💰', label: term ? 'பொருந்திய தொகை' : 'மொத்த தொகை', value: '₹ ' + totalAmt.toLocaleString('en-IN', {minimumFractionDigits:2}) }
+      ].map(s => `
+        <div style="background:var(--card);border:1.5px solid var(--border);border-radius:12px;padding:16px;text-align:center;box-shadow:var(--shadow);">
+          <div style="font-size:24px;margin-bottom:4px;">${s.icon}</div>
+          <div style="font-size:20px;font-weight:700;color:var(--navy);">${s.value}</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">${s.label}</div>
+        </div>`).join('');
+
+      const info = document.getElementById('voucherListSearchInfo');
+      if (info) info.textContent = term ? (rows.length + ' / ' + all.length + ' வவுச்சர்கள் பொருந்துகின்றன') : '';
+
+      document.getElementById('voucherListTableBody').innerHTML = rows.length ? rows.map((r, i) => `
+        <tr>
+          <td class="ctr">${i + 1}</td>
+          <td style="font-weight:700; color:var(--navy); font-size:15px;">${_pe(r.voucherNo)}</td>
+          <td style="font-weight:600;">${_pe(r.magazine)}</td>
+          <td class="ctr">${_pe(r.quarter)}</td>
+          <td class="ctr">${_pe(r.setNo) || '—'}</td>
+          <td class="num">₹ ${(r.amountPaid||0).toLocaleString('en-IN',{minimumFractionDigits:2})}</td>
+        </tr>`).join('') :
+        '<tr><td colspan="6" class="ctr" style="padding:18px; color:var(--muted);">❌ பொருந்தும் இதழ் / வவுச்சர் இல்லை.</td></tr>';
+    }
+    function filterVoucherList() { renderVoucherList(); }
+    function clearVoucherSearch() {
+      const si = document.getElementById('voucherListSearch');
+      if (si) { si.value = ''; si.focus(); }
+      renderVoucherList();
+    }
+
     async function loadAllVouchers() {
       setStatus('voucherListStatus', 'loading', '<span class="spinner dark"></span> வவுச்சர்கள் ஏற்றப்படுகின்றன...');
       const wrap = document.getElementById('voucherListTableWrap');
@@ -4900,29 +4953,10 @@
           wrap.style.display = 'none'; return;
         }
 
-        // Stats
-        const totalAmt = rows.reduce((s, r) => s + r.amountPaid, 0);
-        document.getElementById('voucherListStats').innerHTML = [
-          { icon: '🔖', label: 'மொத்த வவுச்சர்கள்', value: rows.length },
-          { icon: '💰', label: 'மொத்த தொகை',        value: '₹ ' + totalAmt.toLocaleString('en-IN', {minimumFractionDigits:2}) }
-        ].map(s => `
-          <div style="background:var(--card);border:1.5px solid var(--border);border-radius:12px;padding:16px;text-align:center;box-shadow:var(--shadow);">
-            <div style="font-size:24px;margin-bottom:4px;">${s.icon}</div>
-            <div style="font-size:20px;font-weight:700;color:var(--navy);">${s.value}</div>
-            <div style="font-size:12px;color:var(--muted);margin-top:2px;">${s.label}</div>
-          </div>`).join('');
-
-        // Table
-        const tbody = document.getElementById('voucherListTableBody');
-        tbody.innerHTML = rows.map((r, i) => `
-          <tr>
-            <td class="ctr">${i + 1}</td>
-            <td style="font-weight:700; color:var(--navy); font-size:15px;">${r.voucherNo}</td>
-            <td style="font-weight:600;">${r.magazine}</td>
-            <td class="ctr">${r.quarter}</td>
-            <td class="ctr">${r.setNo || '—'}</td>
-            <td class="num">₹ ${(r.amountPaid||0).toLocaleString('en-IN',{minimumFractionDigits:2})}</td>
-          </tr>`).join('');
+        window._allVoucherRows = rows;
+        const si = document.getElementById('voucherListSearch');
+        if (si) si.value = '';
+        renderVoucherList();
 
         wrap.style.display = 'block';
         clearStatus('voucherListStatus');
@@ -5439,6 +5473,8 @@
         '<td>' + fd(r.paymentDate) + '</td><td>' + _pe(r.transactionNo || '—') + '</td>' +
         '<td>' + _pe(r.voucherNo || '—') + '</td><td>' + _pe(r.billSetNo || '—') + '</td>' +
         '<td><button class="btn-secondary" onclick="fxEditRow(' + i + ')">✏️ திருத்து</button>' +
+        (r.monthTick ? '<div style="margin-top:6px;"><button class="btn-primary" style="padding:6px 12px;font-size:12.5px;" onclick="fxFixMonths(' + i + ')">📅 மாதம் மட்டும் திருத்து</button></div>' +
+          '<div style="margin-top:6px;"><button class="btn-primary" style="padding:6px 12px;font-size:12.5px;" onclick="fxAddShortInvoice(' + i + ')">➕ குறை மாத இன்வாய்ஸ் சேர்</button></div>' : '') +
         (_fxBaseName(r.magazine) ? '<div style="margin-top:6px;"><button class="btn-primary" style="padding:6px 12px;font-size:12.5px;" onclick="fxRowToPart(' + i + ')">➕ \'' + _pe(_fxBaseName(r.magazine)) + '\'-ன் Part ஆக மாற்று</button></div>' : '') +
         '</td></tr>').join('') ||
         '<tr><td colspan="10" class="ctr" style="padding:18px; color:var(--muted);">பதிவுகள் இல்லை.</td></tr>';
@@ -5489,6 +5525,106 @@
       if (!d.success) { setStatus('fxRowsStatus', 'error', '❌ ' + _pe(d.message)); return; }
       await fxScan();
       document.getElementById('fxMagSelect').value = target;
+      await fxLoadRows();
+      setStatus('fxRowsStatus', 'success', '✅ ' + _pe(d.message));
+    }
+    // மாதங்களை மட்டும் திருத்து — தொகை புலங்கள் இல்லை
+    async function fxFixMonths(i) {
+      const r = (window._fxRows || [])[i];
+      if (!r) return;
+      const names = r.monthNames, used = r.usedByOthers || [];
+      const chips = [1, 2, 3].map(m => {
+        const u = used.includes(m);
+        return '<label class="mc-chip' + (u ? ' used' : '') + '"><input type="checkbox" value="' + m + '"' + (u ? ' disabled' : '') +
+          ((r.months || []).includes(m) ? ' checked' : '') + '><span>' + _pe(names[m - 1]) + '</span>' + (u ? '<small>வேறு Part-ல் உள்ளது</small>' : '') + '</label>';
+      }).join('');
+      const res = await showConfirmCard({
+        icon: '📅', title: 'மாதங்களை மட்டும் திருத்து', subtitle: r.magazine + ' · ' + r.quarter + ' · Part ' + r.part, wide: true,
+        html: '<div class="cc-msg">தற்போது: <b>' + _pe(r.monthsText) + '</b>. உண்மையில் வந்த மாதங்களை மட்டும் டிக் செய்யவும்.</div>' +
+          '<div class="mc-chips" id="fxMMonths">' + chips + '</div>' +
+          '<div class="cc-note">' + (r.isPaid ? '✔ வழங்கிய தொகை ₹' + _pm(r.paidAmt) + ', Voucher, Txn, Set எதுவும் மாறாது. ' : '') +
+          'தொகை எதுவும் இங்கே மாற்றப்படாது. குறை மாதங்களுக்கு பிறகு "➕ குறை மாத இன்வாய்ஸ் சேர்" மூலம் புதிய இன்வாய்ஸ் சேர்க்கலாம்.</div>',
+        buttons: [{ label: 'ரத்து', value: false, style: 'ghost' }, { label: '💾 மாதங்களைச் சேமி', value: true, style: 'primary' }],
+        onMount: function (ov) {
+          const ok = ov.querySelector('.cc-btn.primary');
+          const boxes = [].slice.call(ov.querySelectorAll('#fxMMonths input'));
+          const refresh = () => { ok.disabled = !boxes.some(b => b.checked); };
+          boxes.forEach(b => b.addEventListener('change', refresh)); refresh();
+        },
+        resolveWith: function (val, ov) {
+          if (val !== true) return null;
+          return { id: r.id, months: [].slice.call(ov.querySelectorAll('#fxMMonths input:checked')).map(b => parseInt(b.value)) };
+        }
+      });
+      if (!res) return;
+      const d = await _fxApi('/api/admin/data-fix/fix-months', res);
+      if (!d.success) { setStatus('fxRowsStatus', 'error', '❌ ' + _pe(d.message)); return; }
+      await fxScan();
+      document.getElementById('fxMagSelect').value = r.magazine;
+      await fxLoadRows();
+      setStatus('fxRowsStatus', 'success', '✅ ' + _pe(d.message));
+    }
+    // 'முழுமை' எனத் தவறாகப் பதிவானதைத் திருத்தி, குறை மாதங்களுக்கு புதிய இன்வாய்ஸ் சேர்க்க
+    async function fxAddShortInvoice(i) {
+      const r = (window._fxRows || [])[i];
+      if (!r) return;
+      const names = r.monthNames, used = r.usedByOthers || [], own = r.months || [];
+      const chips = [1, 2, 3].map(m => {
+        const dis = !own.includes(m);
+        return '<label class="mc-chip' + (dis ? ' used' : '') + '"><input type="checkbox" value="' + m + '" disabled' + (dis ? '' : ' checked') +
+          '><span>' + _pe(names[m - 1]) + '</span>' + (dis ? '<small>' + (used.includes(m) ? 'வேறு Part-ல் உள்ளது' : 'இப்பதிவில் இல்லை') + '</small>' : '') + '</label>';
+      }).join('');
+      const inp = (id, label, val, type, extra) => '<div class="field" style="margin-bottom:10px;"><label>' + label + '</label>' +
+        '<input type="' + (type || 'text') + '" id="' + id + '" value="' + _pe(val) + '"' + (extra || '') + '></div>';
+      const baseQi = Math.max(r.qtrIssues || 0, 0);
+      const res = await showConfirmCard({
+        icon: '🗓️', title: 'குறை மாத இன்வாய்ஸ் சேர்', subtitle: r.magazine + ' · ' + r.quarter + ' · Part ' + r.part, wide: true,
+        html:
+          '<div class="cc-msg">இந்தப் பதிவில் உள்ள மாதங்கள் கீழே. இதில் இல்லாத (குறை) மாதங்களுக்கு, அதே இதழ்/Quarter-ல் புதிய Part ஆக இன்வாய்ஸ் சேரும். (மாதங்களை மாற்ற: "📅 மாதம் மட்டும் திருத்து".)</div>' +
+          '<div class="mc-chips" id="fxSMonths">' + chips + '</div>' +
+          '<div class="cc-note" id="fxSInfo"></div>' +
+          '<div style="margin-top:10px;"><div style="font-weight:700;margin-bottom:6px;">புதிய (குறை மாத) இன்வாய்ஸ்</div>' +
+          inp('fxSInv', 'Invoice Number', '') + inp('fxSInvD', 'Invoice Date', '', 'date') +
+          inp('fxSQi', 'QTR Issues (குறை மாதங்களுக்கு)', '', 'number', ' min="1" step="1"') +
+          inp('fxSReq', 'Requested Amount (₹)', '', 'number', ' step="0.01"') + '</div>' +
+          '<div class="cc-note">' + (r.isPaid ? '✔ இப்பதிவில் வழங்கிய தொகை ₹' + _pm(r.paidAmt) + ', Voucher, Txn எதுவும் மாறாது. ' : '') +
+          'Quarter Non-supply ஒரே முறை மட்டுமே கழியும்.</div>',
+        buttons: [{ label: 'ரத்து', value: false, style: 'ghost' }, { label: '💾 இன்வாய்ஸ் சேர்', value: true, style: 'primary' }],
+        onMount: function (ov) {
+          const ok = ov.querySelector('.cc-btn.primary');
+          const boxes = [].slice.call(ov.querySelectorAll('#fxSMonths input'));
+          const qi = ov.querySelector('#fxSQi'), req = ov.querySelector('#fxSReq'), info = ov.querySelector('#fxSInfo');
+          const inv = ov.querySelector('#fxSInv'), invd = ov.querySelector('#fxSInvD');
+          let qiEdited = false, reqEdited = false;
+          const missing = () => [1, 2, 3].filter(m => !used.includes(m) && !boxes.some(b => b.checked && parseInt(b.value) === m));
+          const recalc = () => {
+            const miss = missing();
+            if (!qiEdited) qi.value = miss.length && baseQi ? Math.max(1, Math.round(baseQi * miss.length / 3)) : '';
+            if (!reqEdited) req.value = qi.value ? (r.issuePrice * r.subscriptions * (parseInt(qi.value) || 0)).toFixed(2) : '';
+            info.innerHTML = miss.length ? 'குறை மாதம்: <b>' + miss.map(m => _pe(names[m - 1])).join(', ') + '</b>' : '⚠ குறை மாதம் எதுவும் இல்லை — ஒரு மாதத்தின் டிக்கை நீக்கவும்.';
+            ok.disabled = !miss.length || !boxes.some(b => b.checked) || !inv.value.trim() || !invd.value || !(parseInt(qi.value) > 0);
+          };
+          boxes.forEach(b => b.addEventListener('change', recalc));
+          qi.addEventListener('input', () => { qiEdited = true; reqEdited = false; recalc(); });
+          req.addEventListener('input', () => { reqEdited = true; });
+          inv.addEventListener('input', recalc); invd.addEventListener('input', recalc);
+          recalc();
+        },
+        resolveWith: function (val, ov) {
+          if (val !== true) return null;
+          return {
+            id: r.id,
+            keepMonths: [].slice.call(ov.querySelectorAll('#fxSMonths input:checked')).map(b => parseInt(b.value)),
+            invoiceNo: ov.querySelector('#fxSInv').value, invoiceDate: ov.querySelector('#fxSInvD').value,
+            qtrIssues: ov.querySelector('#fxSQi').value, requestedAmt: ov.querySelector('#fxSReq').value
+          };
+        }
+      });
+      if (!res) return;
+      const d = await _fxApi('/api/admin/data-fix/add-part-invoice', res);
+      if (!d.success) { setStatus('fxRowsStatus', 'error', '❌ ' + _pe(d.message)); return; }
+      await fxScan();
+      document.getElementById('fxMagSelect').value = r.magazine;
       await fxLoadRows();
       setStatus('fxRowsStatus', 'success', '✅ ' + _pe(d.message));
     }
