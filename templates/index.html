@@ -2311,6 +2311,94 @@
       loadAllData(quarter);
     }
 
+    // ─── சேமித்தபின்: இன்வாய்சில் எழுத Vendor Code (1602 / 1602-V வேறுபடுத்தி) ───
+    async function showVendorCodeCard(magazine, invoiceNo, quarter) {
+      let code = '', failed = false;
+      try {
+        const gs = await new Promise((res, rej) => {
+          google.script.run.withSuccessHandler(res).withFailureHandler(rej).getGroupStatus(quarter, magazine);
+        });
+        code = (gs && gs.code) || '';
+      } catch (e) { failed = true; }
+      const isV = /-V$/.test(code);
+      const color = !code ? '#a32020' : (isV ? '#a15c00' : '#1f6b3a');
+      const main = code || (failed ? 'Code-ஐப் பெற முடியவில்லை' : 'Vendor Code பதிவு இல்லை');
+      await showConfirmCard({
+        icon: code ? '✍️' : '⚠️', title: 'இன்வாய்சில் Vendor Code எழுதவும்',
+        subtitle: quarter,
+        html: '<div class="cc-msg"><b>' + _ccEsc(magazine) + '</b> · Invoice No: <b>' + _ccEsc(invoiceNo) + '</b></div>' +
+              '<div style="margin-top:12px; padding:16px; border:3px solid ' + color + '; border-radius:12px; text-align:center; color:' + color + ';">' +
+              '<div style="font-size:' + (code ? 40 : 20) + 'px; font-weight:800; letter-spacing:1px;">' + _ccEsc(main) + '</div>' +
+              (code ? '<div style="font-size:16px; font-weight:700; margin-top:4px;">' + (isV ? 'Business Vendor' : 'Beneficiary') + '</div>' : '') +
+              '</div>',
+        buttons: [{ label: code ? '✅ இன்வாய்சில் எழுதிக்கொண்டேன்' : 'சரி', value: true, style: 'primary' }]
+      });
+    }
+
+    // ─── ஒரே Vendor Code குழு: இன்வாய்ஸ் பதிவாகாத மற்ற இதழ்கள் popup ───
+    let _skipInvGroupPopupOnce = false;
+
+    async function _invoicePendingSiblings(magazine, quarter) {
+      try {
+        const gs = await new Promise((res, rej) => {
+          google.script.run.withSuccessHandler(res).withFailureHandler(rej).getGroupStatus(quarter, magazine);
+        });
+        const list = ((gs && gs.siblings) || []).filter(x => !x.otherQuarter && x.status === 'no_invoice');
+        return list.length ? { gs, list } : null;
+      } catch (e) { return null; }   // popup பெற முடியாவிட்டாலும் படிவம் தொடரட்டும்
+    }
+    function _invoiceSiblingRows(list) {
+      return '<div class="gs-list">' + list.map(x =>
+        '<div class="gs-row noinv"><span class="gs-ic">❗</span><span class="gs-name">' + _ccEsc(x.label || x.magazine) +
+        '</span><span class="gs-note">' + (x.partialMissing ? 'நிலுவை' : 'Invoice பதிவாகவில்லை') + '</span></div>').join('') + '</div>';
+    }
+    // இதழைத் தேர்ந்தெடுத்ததும் — நினைவூட்டல் மட்டும்
+    async function showInvoiceGroupReminder(magazine, quarter) {
+      const r = await _invoicePendingSiblings(magazine, quarter);
+      if (!r || document.getElementById('magazine').value !== magazine) return;
+      await showConfirmCard({
+        icon: '⚠️', title: 'ஒரே நிறுவனத்தின் மற்ற இதழ்கள்',
+        subtitle: (r.gs.vendorName || '') + ' · Code: ' + r.gs.code + ' · ' + quarter,
+        wide: true,
+        html: '<div class="cc-msg"><b>' + _ccEsc(magazine) + '</b> இதழின் நிறுவனத்துக்கு இந்த Quarter-ல் கீழ்க்காணும் இதழ்களுக்கும் ' +
+              'இன்வாய்ஸ் பதிவு செய்ய வேண்டியுள்ளது.</div>' + _invoiceSiblingRows(r.list),
+        buttons: [{ label: '✅ சரி, தொடர்கிறேன்', value: null, style: 'primary' }]
+      });
+    }
+    // சேமித்தபின் — மீதமுள்ள இதழுக்கு ஒரே கிளிக்கில் செல்ல
+    async function showRemainingInvoiceGroupCard(magazine, quarter) {
+      const r = await _invoicePendingSiblings(magazine, quarter);
+      if (!r) return;
+      const buttons = r.list.map(x => ({ label: '➡️ ' + (x.label || x.magazine), value: x.magazine, style: 'primary' }));
+      buttons.push({ label: 'பிறகு பார்க்கிறேன்', value: null, style: 'ghost' });
+      const chosen = await showConfirmCard({
+        icon: '🧾', title: 'இன்னும் இன்வாய்ஸ் பதிவு செய்ய வேண்டியவை',
+        subtitle: (r.gs.vendorName || '') + ' · Code: ' + r.gs.code + ' · ' + quarter,
+        wide: true,
+        html: '<div class="cc-msg"><b>' + _ccEsc(magazine) + '</b> சேமிக்கப்பட்டது. மீதமுள்ள இதழைப் பதிவு செய்ய கீழே கிளிக் செய்யவும்:</div>' +
+              _invoiceSiblingRows(r.list),
+        buttons
+      });
+      if (chosen) await _gotoInvoice(quarter, chosen);
+    }
+    // அதே Quarter-ல் அந்த இதழைத் தேர்ந்தெடுக்க (தேவையெனில் மொழியும் மாறும்)
+    async function _gotoInvoice(quarter, magazine) {
+      LangSel.reset('invoiceForm');     // முந்தைய மொழி வடிகட்டல் இன்றி இதழின் மொழியைக் கண்டறிய
+      await LangSel.ensureFor('invoiceForm', magazine);
+      document.getElementById('quarter').value = quarter;
+      resetInvUpdateMode(true);
+      const sel = document.getElementById('magazine');
+      sel.disabled = false;
+      await loadAllData(quarter);
+      sel.value = magazine;
+      if (sel.value !== magazine) {
+        setStatus('status', 'error', '⚠️ ' + _ccEsc(magazine) + ' — பட்டியலில் இல்லை. Master-ல் இந்த Quarter-ஐச் சரிபார்க்கவும்.');
+        return;
+      }
+      _skipInvGroupPopupOnce = true;
+      try { await onMagazineChangeInvoiceForm(); } finally { _skipInvGroupPopupOnce = false; }
+    }
+
     // ─── ஒரே Vendor Code குழு இன்வாய்ஸ்கள்: பட்டியலிட்டு, தேர்ந்தால் Invoice No/Date நிரம்பும் (திருத்தலாம்) ───
     let _grpInvoices = [];
     function hideGroupInvoices() {
@@ -2407,6 +2495,12 @@
         if (info.parts.length === 1) { startEditPart(info.parts[0].part); }
         else { setStatus('status', 'error', '⚠️ பல Part உள்ளன — மேலே தேவையான Part-ல் "Update செய்" என்பதைக் கிளிக் செய்யவும்.'); }
         return;
+      }
+      // ஒரே Vendor Code-ல் இன்வாய்ஸ் பதிவாகாத மற்ற இதழ்கள் — நினைவூட்டல் popup
+      if (_skipInvGroupPopupOnce) { _skipInvGroupPopupOnce = false; }
+      else {
+        await showInvoiceGroupReminder(magName, document.getElementById('quarter').value);
+        if (document.getElementById('magazine').value !== magName) return;
       }
       if (info.exists) { await startNewPart(); return; }          // Quarter இன்னும் முழுமையடையவில்லை → அடுத்த Part
       if (info.monthTick) {                                        // முதல் இன்வாய்ஸ்: "முழுமைக்கும் அனுப்பப்பட்டதா?"
@@ -3382,6 +3476,10 @@
             await loadAllData(_keepQ);                 // இதழ் பட்டியலைப் புதுப்பி
             setStatus('status', 'success', _okHtml);   // வெற்றிச் செய்தி மறையாமல் இருக்க
           }
+          // இன்வாய்சில் எழுதிக்கொள்ள Vendor Code (புதிய பதிவு, Update இரண்டுக்கும்)
+          await showVendorCodeCard(payload.magazine, payload.invoiceNo, payload.quarter);
+          // அதே Vendor Code-ல் இன்வாய்ஸ் பதிவாகாத இதழ்கள் இருந்தால் (புதிய பதிவுக்கு மட்டும்)
+          if (!isUpdate && _keepQ) await showRemainingInvoiceGroupCard(payload.magazine, _keepQ);
         } else throw new Error(result.message);
       } catch(e) {
         setStatus('status', 'error', '❌ பிழை: ' + e.message);

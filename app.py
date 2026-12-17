@@ -2398,16 +2398,13 @@ def api_group_status():
                 "SELECT tnpfts_code, vendor_name, payee_name FROM magazines WHERE name=%s", (magazine,)
             )
             m = cur.fetchone()
-            code = norm_code(m["tnpfts_code"]) if m else ""
+            code = vendor_code_key(m["tnpfts_code"]) if m else ""
             if not code:
                 return jsonify({"success": True, "code": "", "vendorName": "", "siblings": []})
             vendor = vendor_display_name(m["vendor_name"], m["payee_name"], code)
 
-            cur.execute(
-                "SELECT name FROM magazines WHERE UPPER(TRIM(COALESCE(tnpfts_code,'')))=%s AND name<>%s",
-                (code, magazine),
-            )
-            names = {r["name"] for r in cur.fetchall()}
+            cur.execute("SELECT name, tnpfts_code FROM magazines WHERE name<>%s", (magazine,))
+            names = {r["name"] for r in cur.fetchall() if vendor_code_key(r["tnpfts_code"]) == code}
 
             # மற்ற Quarter-களில் Invoice பதிவாகி, இன்னும் தொகை வழங்காதவை —
             # தேர்ந்தெடுத்த இதழ் + அதே Vendor Code-ன் அனைத்து இதழ்களும் (தற்போதைய Quarter தவிர)
