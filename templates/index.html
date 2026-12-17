@@ -936,6 +936,10 @@
           <label>Requested Amount (₹) <span style="font-weight:400; color:var(--muted); font-size:12px;">— QTR Issues-ன்படி தானாக நிரம்பும்; Invoice-ல் வேறு தொகை இருந்தால் மாற்றலாம்</span></label>
           <input type="number" id="requestedAmt" step="0.01" placeholder="0.00" disabled oninput="_reqAuto = null; document.getElementById('pM').textContent = this.value || '—';">
         </div>
+        <div class="field">
+          <label>குறிப்பு (விரும்பினால்) — பதிப்பாளர் மெயிலிலும் வரும்</label>
+          <input type="text" id="invoiceNote" placeholder="எ.கா: விலைக் குறைப்பிற்கான காரணம்" disabled>
+        </div>
       </div>
 
       <div class="card">
@@ -1285,9 +1289,11 @@
         </div>
         <div class="btn-row">
           <button class="btn-secondary" onclick="showMailOptions()">← திரும்பு</button>
-          <button id="sendEmailBtn" class="btn-primary" onclick="sendSelectedEmails()">✉️ மெயில் + PDF அனுப்பு</button>
+          <button id="preparePdfBtn" class="btn-primary" onclick="prepareMailPdfs()">📄 PDF தயார் செய்</button>
+          <button id="sendEmailBtn" class="btn-primary" onclick="sendSelectedEmails()" disabled>✉️ மெயில் + PDF அனுப்பு</button>
         </div>
         <div id="emailStatus" class="status"></div>
+        <div id="mailPdfPreview"></div>
         <div id="emailSendResult"></div>
       </div>
       <div class="card" style="margin-top:14px;">
@@ -2547,12 +2553,12 @@
     }
 
     function lockInvoiceFields() {
-      ['invoiceNo', 'invoiceDate', 'requestedAmt'].forEach(id => { document.getElementById(id).disabled = true; });
+      ['invoiceNo', 'invoiceDate', 'requestedAmt', 'invoiceNote'].forEach(id => { document.getElementById(id).disabled = true; });
       document.getElementById('invoiceDetailsLockedNote').style.display = 'block';
     }
 
     function unlockInvoiceFields() {
-      ['invoiceNo', 'invoiceDate', 'requestedAmt'].forEach(id => { document.getElementById(id).disabled = false; });
+      ['invoiceNo', 'invoiceDate', 'requestedAmt', 'invoiceNote'].forEach(id => { document.getElementById(id).disabled = false; });
       document.getElementById('invoiceDetailsLockedNote').style.display = 'none';
     }
 
@@ -3219,7 +3225,7 @@
     async function startNewPart() {
       cov = { full: true, months: [1, 2, 3], part: null };
       isDuplicateExists = false;
-      ['invoiceNo', 'invoiceDate', 'requestedAmt', 'qtrIssues'].forEach(id => { document.getElementById(id).value = ''; });
+      ['invoiceNo', 'invoiceDate', 'requestedAmt', 'qtrIssues', 'invoiceNote'].forEach(id => { document.getElementById(id).value = ''; });
       _reqAuto = null;
       lockInvoiceFields();
       refreshModeUI();
@@ -3239,6 +3245,7 @@
       document.getElementById('invoiceNo').value = p.invoiceNo || '';
       document.getElementById('invoiceDate').value = p.invoiceDateISO || '';
       document.getElementById('requestedAmt').value = p.requestedAmt || '';
+      document.getElementById('invoiceNote').value = p.remarks || '';
       _reqAuto = null;
       document.getElementById('qtrIssues').value = p.qtrIssues || '';
       refreshModeUI();
@@ -3258,6 +3265,7 @@
       const despatch = despatchData[magName] || {};
       currentPayload = Object.assign({
         magazine: magName, invoiceNo, invoiceDate, requestedAmt, quarter,
+        remarks: document.getElementById('invoiceNote').value.trim(),
         issuePrice:    parseFloat(master.issuePrice)    || 0,
         noOfLibraries: parseInt(master.noOfLibraries)   || 0,
         nonSupply:     parseInt(despatch.nonSupply)      || 0,
@@ -3421,6 +3429,7 @@
       const despatch = despatchData[magName] || {};
       currentPayload = {
         magazine: magName, invoiceNo, invoiceDate, requestedAmt, quarter,
+        remarks: document.getElementById('invoiceNote').value.trim(),
         issuePrice:    parseFloat(master.issuePrice)    || 0,
         noOfLibraries: parseInt(master.noOfLibraries)   || 0,
         nonSupply:     parseInt(despatch.nonSupply)      || 0,
@@ -3466,7 +3475,7 @@
             ? '✅ Update வெற்றி! Row ' + result.row + ' புதுப்பிக்கப்பட்டது' + partTxt + '.' + extra
             : '✅ வெற்றி! Row ' + result.row + ' இல் பதிவு — ' + payload.magazine + ' / ' + payload.quarter + partTxt + '.' + extra);
           const _okHtml = document.getElementById('status').innerHTML;
-          ['invoiceNo','invoiceDate','requestedAmt','qtrIssues'].forEach(id => document.getElementById(id).value = '');
+          ['invoiceNo','invoiceDate','requestedAmt','qtrIssues','invoiceNote'].forEach(id => document.getElementById(id).value = '');
           _reqAuto = null;
           // Quarter மற்றும் மொழி அப்படியே இருக்கும் — இதழ் மட்டும் மீண்டும் தேர்ந்தெடுக்கப்படும்
           document.getElementById('magazine').value = '';
@@ -3696,6 +3705,7 @@
           google.script.run.withSuccessHandler(res).withFailureHandler(rej).getPaymentDetails(currentQuarter, magazine, currentPart);
         });
         currentMagazineData = paymentData;
+        document.getElementById('remarks').value = paymentData.remarks || '';   // இன்வாய்ஸ் பதிவில் எழுதிய குறிப்பு
 
         // பல Part / குறை மாத Part: Non-supply, அந்த Part-ல் பதிவானதையே எடுக்கும் (Quarter முழுவதையும் மீண்டும் கழிக்காமல்)
         document.getElementById('nonSupplyInput').value = multiPart ? (paymentData.nonSupply || 0) : (result.nonSupply || 0);
@@ -4207,6 +4217,8 @@
         });
         const tbody = document.getElementById('emailTableBody');
         tbody.innerHTML = '';
+        resetMailPdfs();
+        tbody.onchange = resetMailPdfs;           // தேர்வு மாறினால் PDF-ஐ மீண்டும் தயார் செய்ய வேண்டும்
         if (groups.length === 0) {
           tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--muted);">Transaction Number பதிவு செய்யப்பட்ட இதழ்கள் இல்லை.</td></tr>';
           clearStatus('emailStatus'); return;
@@ -4244,6 +4256,7 @@
           selectAllChk.checked = false;
           selectAllChk.onchange = function() {
             document.querySelectorAll('.mailCheck:not(:disabled)').forEach(cb => cb.checked = this.checked);
+            resetMailPdfs();
           };
         }
 
@@ -4253,6 +4266,53 @@
       } catch(e) {
         setStatus('emailStatus', 'error', '❌ பிழை: ' + e.message);
       } finally { loadSentMails(); }
+    }
+
+    // ─── மெயிலுக்கு முன்: PDF தயாரித்துப் பார்த்தல் ───
+    let _mailPdf = { run: 0, items: [] };
+    function _mailSelKey() {
+      return Array.from(document.querySelectorAll('.mailCheck:checked')).map(cb => cb.dataset.rows).join('|');
+    }
+    function resetMailPdfs() {
+      _mailPdf.items.forEach(x => URL.revokeObjectURL(x.url));
+      _mailPdf = { run: _mailPdf.run + 1, items: [] };
+      document.getElementById('mailPdfPreview').innerHTML = '';
+      document.getElementById('sendEmailBtn').disabled = true;
+    }
+    function mailPdfSeen(i) {
+      const x = _mailPdf.items[i]; if (!x) return;
+      x.seen = true;
+      document.getElementById('mailPdfSeen' + i).textContent = '✅ பார்த்தாகிவிட்டது';
+      if (_mailPdf.items.every(y => y.seen)) {
+        document.getElementById('sendEmailBtn').disabled = false;
+        setStatus('emailStatus', 'success', '✅ PDF சரியாக இருந்தால் "மெயில் + PDF அனுப்பு" அழுத்தவும்.');
+      }
+    }
+    async function prepareMailPdfs() {
+      const boxes = Array.from(document.querySelectorAll('.mailCheck:checked'));
+      resetMailPdfs();
+      if (!boxes.length) { setStatus('emailStatus', 'error', '❗ குறைந்தது ஒரு மெயிலையாவது தேர்வு செய்யவும்'); return; }
+      const run = _mailPdf.run, key = _mailSelKey(), items = [];
+      const btn = document.getElementById('preparePdfBtn');
+      btn.disabled = true;
+      setStatus('emailStatus', 'loading', '<span class="spinner dark"></span> PDF தயாராகிறது...');
+      try {
+        for (const cb of boxes) {
+          const r = await fetch('/api/mail/pdf/' + parseInt(cb.dataset.rows));
+          if (r.status === 401) { location.href = '/login'; return; }
+          if (!r.ok) throw new Error(cb.dataset.name + ' — PDF தயாரிக்க முடியவில்லை');
+          items.push({ name: cb.dataset.name, url: URL.createObjectURL(await r.blob()), seen: false });
+        }
+        if (run !== _mailPdf.run || key !== _mailSelKey()) return;   // இடையில் தேர்வு மாறியது
+        _mailPdf.items = items;
+        document.getElementById('mailPdfPreview').innerHTML = items.map((x, i) =>
+          '<div style="margin-top:8px;padding:10px 14px;border:1px solid #c8a84b;border-radius:10px;">📄 <b>' + _ccEsc(x.name) +
+          '</b> &nbsp; <a href="' + x.url + '" target="_blank" onclick="mailPdfSeen(' + i + ')" style="color:var(--blue);font-weight:700;">👁️ PDF பார்</a>' +
+          ' &nbsp; <span id="mailPdfSeen' + i + '"></span></div>').join('');
+        setStatus('emailStatus', 'success', '✅ PDF தயார். ஒவ்வொரு PDF-ஐயும் "PDF பார்" அழுத்திப் பார்த்த பிறகு அனுப்பு பட்டன் திறக்கும்.');
+      } catch (e) {
+        setStatus('emailStatus', 'error', '❌ ' + e.message);
+      } finally { btn.disabled = false; }
     }
 
     function _mailPdfLink(id) {
@@ -5641,6 +5701,7 @@
         inp('fxEReq', 'Requested Amount', r.requestedAmt, 'number') + inp('fxEPaid', 'Paid Amount', r.paidAmt, 'number') +
         inp('fxEPayD', 'Paid Date', r.paymentDate, 'date') + inp('fxETxn', 'Bank Transaction Number', r.transactionNo) +
         inp('fxEVou', 'Voucher Number', r.voucherNo) + inp('fxESet', 'பில் செட் நம்பர் (Bill Set No)', r.billSetNo) +
+        inp('fxENote', 'குறிப்பு', r.remarks || '') +
         (r.monthTick
           ? '<div class="field" style="margin-bottom:10px;"><label>எந்த மாதங்களுக்கான இன்வாய்ஸ் (Part ' + r.part + ')</label>' +
             '<div class="mc-chips" id="fxEMonths" style="justify-content:flex-start;margin:6px 0 0;">' +
@@ -5660,6 +5721,7 @@
           requestedAmt: ov.querySelector('#fxEReq').value, paidAmt: ov.querySelector('#fxEPaid').value,
           paymentDate: ov.querySelector('#fxEPayD').value, transactionNo: ov.querySelector('#fxETxn').value,
           voucherNo: ov.querySelector('#fxEVou').value, billSetNo: ov.querySelector('#fxESet').value,
+          remarks: ov.querySelector('#fxENote').value,
           months: r.monthTick ? [].slice.call(ov.querySelectorAll('#fxEMonths input:checked')).map(b => parseInt(b.value)) : undefined }
       });
       if (!val) return;

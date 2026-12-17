@@ -1093,8 +1093,12 @@ def build_group_intimation_html(items):
     total_net = sum(i.get("netAmount") or 0 for i in items)
     txns = distinct([i.get("transactionNo") for i in items])
     dates = distinct([i.get("paymentDate") for i in items])
-    remarks = distinct([i.get("remarks") for i in items])
     mag_names = [i["magazine"] for i in items]
+    note_html = "".join(
+        "<p><strong>குறிப்பு (Note):</strong> "
+        + (esc(i["magazine"]) + " — " if len(items) > 1 else "")
+        + esc(i["remarks"]) + "</p>"
+        for i in items if i.get("remarks"))
 
     rows_html = ""
     for n, i in enumerate(items, 1):
@@ -1140,7 +1144,7 @@ def build_group_intimation_html(items):
             "We kindly request you to acknowledge receipt of the same.</p>"
         )
 
-    remarks_txt = f"{esc(quarter)} SETTLED" + (" | " + esc(" | ".join(remarks)) if remarks else "")
+    remarks_txt = f"{esc(quarter)} SETTLED"
 
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><style>
@@ -1167,6 +1171,7 @@ def build_group_intimation_html(items):
         <th>Bill Amt</th><th>Deduction</th><th>Paid Amt</th></tr>
     {rows_html}
   </table>
+  {note_html}
   <p><strong>Transaction Ref No:</strong> {esc(', '.join(txns) or '---')}
      &nbsp;&nbsp;|&nbsp;&nbsp; <strong>Payment Date:</strong> {esc(', '.join(dates) or '---')}</p>
   <p><strong>Remarks:</strong> {remarks_txt}</p>
@@ -1216,10 +1221,9 @@ def build_group_intimation_pdf(items):
     total_net = sum(i.get("netAmount") or 0 for i in items)
     txns = distinct([i.get("transactionNo") for i in items])
     dates = distinct([i.get("paymentDate") for i in items])
-    remarks = distinct([i.get("remarks") for i in items])
     mag_names = [str(i["magazine"]) for i in items]
     dates_txt = ", ".join(dates) or "---"
-    remarks_txt = f"{quarter} SETTLED" + (" | " + " | ".join(remarks) if remarks else "")
+    remarks_txt = f"{quarter} SETTLED"
 
     pdf = FPDF(orientation="P", unit="mm", format="A4")
     pdf.set_margins(18, 20, 18)
@@ -1302,7 +1306,13 @@ def build_group_intimation_pdf(items):
             r.cell(_money(total_ded), style=tot_style)
             r.cell(_money(total_net), style=tot_style)
 
-    pdf.ln(5)
+    pdf.ln(3)
+    for i in items:
+        if i.get("remarks"):
+            pdf.set_x(pdf.l_margin)
+            para([("குறிப்பு (Note): ", True),
+                  ((str(i["magazine"]) + " — " if multi else "") + i["remarks"], False)], size=10.5)
+    pdf.ln(2)
     pdf.set_x(pdf.l_margin)
     para([("Transaction Ref No: ", True), (", ".join(txns) or "---", False),
           ("   |   ", False), ("Payment Date: ", True), (dates_txt, False)], size=10.5)
@@ -1677,6 +1687,8 @@ def api_add_payment():
     invoice_date = payload.get("invoiceDate") or None
     requested_amt = q_num(payload.get("requestedAmt"))
     invoice_no = payload.get("invoiceNo")
+    has_note = "remarks" in payload
+    note = (payload.get("remarks") or "").strip() or None
 
     full_q = payload.get("fullQuarter")
     full_q = True if full_q is None else bool(full_q)
@@ -1735,7 +1747,8 @@ def api_add_payment():
                     UPDATE payments SET
                         issue_price=%s, subscriptions=%s, qtr_issues=%s, total_issues=%s,
                         actual_cost=%s, non_supply=%s, deduction=%s, net_payable=%s,
-                        invoice_no=%s, invoice_date=%s, requested_amt=%s, months=%s, updated_at=now()
+                        invoice_no=%s, invoice_date=%s, requested_amt=%s, months=%s,
+                        remarks=CASE WHEN %s THEN %s ELSE remarks END, updated_at=now()
                     WHERE magazine=%s AND quarter=%s AND part=%s
                     RETURNING id
                     """,
@@ -1743,6 +1756,7 @@ def api_add_payment():
                         issue_price, libraries, qtr_issues, total_issues,
                         actual_cost, non_supply, deduction, net_payable,
                         invoice_no, invoice_date, requested_amt, months_db,
+                        has_note, note,
                         magazine, quarter, part,
                     ),
                 )
@@ -1758,14 +1772,14 @@ def api_add_payment():
                     INSERT INTO payments
                         (sno, magazine, issue_price, subscriptions, qtr_issues, total_issues,
                          actual_cost, non_supply, deduction, net_payable,
-                         invoice_no, invoice_date, requested_amt, quarter, part, months)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                         invoice_no, invoice_date, requested_amt, quarter, part, months, remarks)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     RETURNING id
                     """,
                     (
                         next_sno, magazine, issue_price, libraries, qtr_issues, total_issues,
                         actual_cost, non_supply, deduction, net_payable,
-                        invoice_no, invoice_date, requested_amt, quarter, part, months_db,
+                        invoice_no, invoice_date, requested_amt, quarter, part, months_db, note,
                     ),
                 )
                 new_id = cur.fetchone()["id"]
@@ -1860,7 +1874,7 @@ def api_payment_parts():
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, part, months, quarter, magazine, invoice_no, invoice_date, requested_amt, qtr_issues, "
-                "non_supply, net_payable, paid_amt, payment_date, voucher_no, transaction_no "
+                "non_supply, net_payable, paid_amt, payment_date, voucher_no, transaction_no, remarks "
                 "FROM payments WHERE magazine=%s AND quarter=%s ORDER BY part", (magazine, quarter))
             rows = cur.fetchall()
             _per = periodicity_for(cur, magazine, quarter)
@@ -1880,6 +1894,7 @@ def api_payment_parts():
                 "requestedAmt": float(r["requested_amt"] or 0),
                 "qtrIssues": r["qtr_issues"] or 0,
                 "nonSupply": q_int(r["non_supply"]),
+                "remarks": r["remarks"] or "",
                 "paid": r["payment_date"] is not None,
                 "paymentDate": fmt_date(r["payment_date"]),
                 "paidAmt": float(r["paid_amt"] or 0),
@@ -2073,6 +2088,7 @@ def api_payment_details():
                 "partial": parse_months(row["months"]) != [1, 2, 3],
                 "monthsText": month_span_text(quarter, row["months"]),
                 "nonSupply": q_int(row["non_supply"]),
+                "remarks": row["remarks"] or "",
                 "partCount": part_count,
             }
         )
@@ -3440,7 +3456,7 @@ def api_admin_payment_delete():
                 """
                 UPDATE payments SET
                     paid_amt=0, payment_date=NULL, transaction_no=NULL,
-                    voucher_no=NULL, bill_set_no=NULL, remarks=NULL,
+                    voucher_no=NULL, bill_set_no=NULL,
                     mail_sent=FALSE, pdf_url=NULL, updated_at=now()
                 WHERE magazine=%s AND quarter=%s AND part=%s
                 """,
@@ -3493,7 +3509,7 @@ def api_admin_delete_payment_details():
                 UPDATE payments SET
                     non_supply=0, deduction=0, net_payable=0,
                     paid_amt=0, payment_date=NULL, transaction_no=NULL,
-                    remarks=NULL, bill_set_no=NULL, mail_sent=FALSE, pdf_url=NULL,
+                    bill_set_no=NULL, mail_sent=FALSE, pdf_url=NULL,
                     voucher_no=NULL, updated_at=now()
                 WHERE magazine=%s AND quarter=%s AND part=%s
                 """,
@@ -3556,7 +3572,7 @@ def api_admin_delete_transaction():
                     UPDATE payments SET
                         non_supply=0, deduction=0, net_payable=0,
                         paid_amt=0, payment_date=NULL, transaction_no=NULL,
-                        remarks=NULL, bill_set_no=NULL, updated_at=now()
+                        bill_set_no=NULL, updated_at=now()
                     WHERE magazine=%s AND quarter=%s AND part=%s
                     """,
                     (magazine, quarter, part),
@@ -3578,7 +3594,7 @@ def api_admin_delete_transaction():
                     UPDATE payments SET
                         non_supply=0, deduction=0, net_payable=0,
                         paid_amt=0, payment_date=NULL, transaction_no=NULL,
-                        voucher_no=NULL, remarks=NULL, bill_set_no=NULL,
+                        voucher_no=NULL, bill_set_no=NULL,
                         mail_sent=FALSE, pdf_url=NULL, updated_at=now()
                     WHERE magazine=%s AND quarter=%s AND part=%s
                     """,
@@ -7310,7 +7326,7 @@ def api_fx_payments():
             month_tick = uses_month_tick(mg["periodicity"] if mg else "")
             cur.execute(
                 "SELECT id, magazine, quarter, part, months, invoice_no, invoice_date, requested_amt, paid_amt, "
-                "       payment_date, transaction_no, voucher_no, bill_set_no, issue_price, subscriptions, qtr_issues FROM payments "
+                "       payment_date, transaction_no, voucher_no, bill_set_no, remarks, issue_price, subscriptions, qtr_issues FROM payments "
                 "WHERE magazine=%s ORDER BY quarter, part", (magazine,))
             db_rows = cur.fetchall()
             rows = []
@@ -7333,6 +7349,7 @@ def api_fx_payments():
                     "paymentDate": r["payment_date"].isoformat() if r["payment_date"] else "",
                     "transactionNo": r["transaction_no"] or "", "voucherNo": r["voucher_no"] or "",
                     "billSetNo": (r["bill_set_no"] or "").strip(),
+                    "remarks": r["remarks"] or "",
                 })
         return jsonify({"success": True, "rows": rows})
     finally:
@@ -7573,6 +7590,7 @@ def api_fx_update_payment():
                     and bill_set_no in _closed_bill_sets(cur, new_q):
                 return jsonify({"success": False, "message":
                     "Set %s (%s) Voucher எடுத்து முடிக்கப்பட்டது. வேறு Set எண் கொடுக்கவும்." % (bill_set_no, new_q)}), 400
+            note = ((data.get("remarks") or "").strip() or None) if "remarks" in data else old["remarks"]
             months_req = None
             if isinstance(data.get("months"), list):
                 months_req = sorted({x for x in (q_int(v) for v in data.get("months")) if 1 <= x <= 3})
@@ -7649,9 +7667,9 @@ def api_fx_update_payment():
             cur.execute(
                 "UPDATE payments SET magazine=%s, quarter=%s, invoice_no=%s, invoice_date=%s, requested_amt=%s, "
                 "paid_amt=%s, payment_date=%s, transaction_no=%s, voucher_no=%s, bill_set_no=%s, months=%s, "
-                "updated_at=now() WHERE id=%s",
+                "remarks=%s, updated_at=now() WHERE id=%s",
                 (new_mag, new_q, invoice_no, invoice_date, requested, paid, payment_date, txn,
-                 voucher_no, bill_set_no, months_db, pid))
+                 voucher_no, bill_set_no, months_db, note, pid))
 
             if months_changed:
                 old_cnt, new_cnt = len(parse_months(old["months"])), len(parse_months(months_db))
@@ -7687,11 +7705,11 @@ def api_fx_update_payment():
                         "invoice_date": old["invoice_date"], "requested_amt": old["requested_amt"],
                         "paid_amt": old["paid_amt"], "payment_date": old["payment_date"],
                         "transaction_no": old["transaction_no"], "voucher_no": old["voucher_no"],
-                        "bill_set_no": old["bill_set_no"], "months": old["months"]},
+                        "bill_set_no": old["bill_set_no"], "months": old["months"], "remarks": old["remarks"]},
                 "new": {"magazine": new_mag, "quarter": new_q, "invoice_no": invoice_no,
                         "invoice_date": invoice_date, "requested_amt": requested, "paid_amt": paid,
                         "payment_date": payment_date, "transaction_no": txn, "voucher_no": voucher_no,
-                        "bill_set_no": bill_set_no, "months": months_db},
+                        "bill_set_no": bill_set_no, "months": months_db, "remarks": note},
             })
         conn.commit()
         return jsonify({"success": True, "message": "பதிவு புதுப்பிக்கப்பட்டது." + months_note})
