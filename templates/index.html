@@ -1809,18 +1809,30 @@
                 <th>Invoice No</th>
                 <th style="text-align:right;">Net Payable (₹)</th>
                 <th style="text-align:right;">Requested Amt (₹)</th>
+                <th style="text-align:right;">Paid Amt (₹)</th>
                 <th style="text-align:right;">Difference (₹)</th>
                 <th>நிலை</th>
               </tr>
             </thead>
             <tbody id="mismatchTableBody">
-              <tr><td colspan="8" style="text-align:center;padding:32px;color:var(--muted);">ஏற்றப்படுகிறது...</td></tr>
+              <tr><td colspan="9" style="text-align:center;padding:32px;color:var(--muted);">ஏற்றப்படுகிறது...</td></tr>
             </tbody>
           </table>
         </div>
         <div id="mismatchStatus" class="status"></div>
         <div style="margin-top:20px;">
           <button class="btn-secondary" onclick="backToWelcome()">← முகப்பிற்கு</button>
+        </div>
+      </div>
+
+      <!-- 🔍 வித்தியாசம் — விவரம் (வரிசையைக் கிளிக் செய்தால்) -->
+      <div id="mismatchDetailOverlay" class="dialog-overlay" onclick="if(event.target===this)closeMismatchDetail()">
+        <div class="dialog-box" style="max-width:600px;">
+          <h3>🔍 <span id="mdTitle">விவரம்</span></h3>
+          <div id="mdBody"></div>
+          <div class="dialog-actions" style="margin-top:18px;">
+            <button class="btn-secondary" onclick="closeMismatchDetail()">✖ மூடு</button>
+          </div>
         </div>
       </div>
     </div>
@@ -5143,12 +5155,12 @@
     async function loadAmountMismatch() {
       setStatus('mismatchStatus', 'loading', '<span class="spinner dark"></span> தரவு ஏற்றப்படுகிறது...');
       document.getElementById('mismatchTableBody').innerHTML =
-        '<tr><td colspan="8" style="text-align:center;padding:32px;color:var(--muted);"><span class="spinner dark"></span> ஏற்றப்படுகிறது...</td></tr>';
+        '<tr><td colspan="9" style="text-align:center;padding:32px;color:var(--muted);"><span class="spinner dark"></span> ஏற்றப்படுகிறது...</td></tr>';
       try {
         const result = await new Promise((res, rej) => {
           google.script.run.withSuccessHandler(res).withFailureHandler(rej).getAmountMismatch();
         });
-        allMismatchData = result || [];
+        allMismatchData = (result || []).map((r, i) => Object.assign({ _i: i }, r));
 
         // Stats
         const excessCount = allMismatchData.filter(r => r.status === 'EXCESS').length;
@@ -5177,14 +5189,14 @@
       } catch(e) {
         setStatus('mismatchStatus', 'error', '❌ பிழை: ' + e.message);
         document.getElementById('mismatchTableBody').innerHTML =
-          '<tr><td colspan="8" style="text-align:center;padding:32px;color:var(--error-fg);">தரவு ஏற்ற முடியவில்லை</td></tr>';
+          '<tr><td colspan="9" style="text-align:center;padding:32px;color:var(--error-fg);">தரவு ஏற்ற முடியவில்லை</td></tr>';
       }
     }
 
     function renderMismatchTable(data) {
       const tbody = document.getElementById('mismatchTableBody');
       if (!data || data.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:32px;color:var(--muted);">வித்தியாசம் உள்ள பதிவுகள் எதுவும் கிடைக்கவில்லை</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;padding:32px;color:var(--muted);">வித்தியாசம் உள்ள பதிவுகள் எதுவும் கிடைக்கவில்லை</td></tr>';
         return;
       }
       tbody.innerHTML = data.map((row, i) => {
@@ -5193,19 +5205,67 @@
         const badge = isExcess
           ? '<span style="background:#fdecea;color:#c0392b;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:700;">🔴 EXCESS</span>'
           : '<span style="background:#fff8dc;color:#b8860b;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:700;">🟡 SHORT</span>';
-        return `<tr>
+        const unpaid = !(row.paidAmt > 0);
+        const paidCell = unpaid
+          ? '<span style="color:var(--muted);font-size:12px;">செலுத்தவில்லை</span>'
+          : '₹ ' + (row.paidAmt||0).toFixed(2);
+        const diffNote = unpaid
+          ? '<div style="font-size:10.5px;font-weight:400;color:var(--muted);">(Requested அடிப்படை)</div>'
+          : '<div style="font-size:10.5px;font-weight:400;color:var(--muted);">(Paid அடிப்படை)</div>';
+        return `<tr style="cursor:pointer;" title="விவரம் பார்க்க கிளிக் செய்யவும்" onclick="showMismatchDetail(${row._i})">
           <td style="text-align:center;">${i + 1}</td>
           <td style="font-weight:600;">${row.magazine || '—'}</td>
           <td style="text-align:center;">${row.quarter || '—'}</td>
           <td style="text-align:center;">${row.invoiceNo || '—'}</td>
           <td style="text-align:right;">₹ ${(row.netPayable||0).toFixed(2)}</td>
           <td style="text-align:right;">₹ ${(row.requestedAmt||0).toFixed(2)}</td>
+          <td style="text-align:right;">${paidCell}</td>
           <td style="text-align:right;color:${diffColor};font-weight:700;">
-            ${isExcess ? '+' : ''}₹ ${(row.difference||0).toFixed(2)}
+            ${isExcess ? '+' : ''}₹ ${(row.difference||0).toFixed(2)}${diffNote}
           </td>
           <td style="text-align:center;">${badge}</td>
         </tr>`;
       }).join('');
+    }
+
+    function showMismatchDetail(idx) {
+      const r = allMismatchData.find(x => x._i === idx);
+      if (!r) return;
+      const m = v => '₹ ' + (Number(v)||0).toFixed(2);
+      const cell = (label, val, strong) => `
+        <div style="background:#f5f8ff;border:1px solid var(--border);border-radius:10px;padding:10px 12px;">
+          <div style="font-size:11.5px;color:var(--muted);">${label}</div>
+          <div style="font-size:${strong?'16':'14.5'}px;font-weight:700;color:var(--navy);margin-top:2px;">${val}</div>
+        </div>`;
+      const isExcess = r.status === 'EXCESS';
+      document.getElementById('mdTitle').textContent = r.magazine || 'விவரம்';
+      document.getElementById('mdBody').innerHTML = `
+        <div style="font-size:13px;color:var(--muted);margin-bottom:10px;">${r.quarter || ''}</div>
+        <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px;">
+          ${cell('இன்வாய்ஸ் எண்', r.invoiceNo || '—')}
+          ${cell('இன்வாய்ஸ் தேதி', r.invoiceDate || '—')}
+          ${cell('நூலக எண்ணிக்கை', r.libraries)}
+          ${cell('இதழ் விலை', m(r.issuePrice))}
+          ${cell('காலமுறை', r.periodicity || '—')}
+          ${cell('இதழ்களின் எண்ணிக்கை (காலாண்டு)', r.qtrIssues)}
+          ${cell('மொத்த இதழ்கள் (நூலகம் × இதழ்)', r.totalIssues)}
+          ${cell('Non-Supply இதழ்கள்', r.nonSupply)}
+          ${cell('Actual Cost', m(r.actualCost))}
+          ${cell('கழிவு', m(r.deduction))}
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px;">
+          ${cell('Net Payable', m(r.netPayable), true)}
+          ${cell('Requested', m(r.requestedAmt), true)}
+          ${cell('Paid', r.paidAmt > 0 ? m(r.paidAmt) : 'செலுத்தவில்லை', true)}
+        </div>
+        <div style="margin-top:12px;font-weight:700;color:${isExcess ? '#c0392b' : '#b8860b'};">
+          ${isExcess ? '🔴 கூடுதல்' : '🟡 குறைவு'}: ${isExcess ? '+' : ''}${m(r.difference)}
+          <span style="font-weight:400;color:var(--muted);font-size:12px;">(${r.basis === 'PAID' ? 'Paid − Net Payable' : 'Requested − Net Payable'})</span>
+        </div>`;
+      document.getElementById('mismatchDetailOverlay').classList.add('show');
+    }
+    function closeMismatchDetail() {
+      document.getElementById('mismatchDetailOverlay').classList.remove('show');
     }
 
     function filterMismatchTable() {

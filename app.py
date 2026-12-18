@@ -4211,30 +4211,58 @@ def api_amount_mismatch():
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM payments ORDER BY quarter, magazine")
             rows = lang_rows(cur, cur.fetchall())
-        result = []
-        for r in rows:
-            magazine = (r["magazine"] or "").strip()
-            if not magazine:
-                continue
-            net_payable = float(r["net_payable"] or 0)
-            requested_amt = float(r["requested_amt"] or 0)
-            if net_payable == 0 and requested_amt == 0:
-                continue
-            if net_payable == requested_amt:
-                continue
-            difference = requested_amt - net_payable
-            result.append(
-                {
-                    "sno": r["sno"] or "",
-                    "magazine": part_label(magazine, r["part"], r["months"], r["quarter"]),
-                    "quarter": r["quarter"] or "",
-                    "invoiceNo": r["invoice_no"] or "",
-                    "netPayable": net_payable,
-                    "requestedAmt": requested_amt,
-                    "difference": difference,
-                    "status": "EXCESS" if difference > 0 else "SHORT",
-                }
-            )
+            per_cache = {}          # quarter -> {இதழ்: periodicity}
+            result = []
+            for r in rows:
+                magazine = (r["magazine"] or "").strip()
+                if not magazine:
+                    continue
+                net_payable = float(r["net_payable"] or 0)
+                requested_amt = float(r["requested_amt"] or 0)
+                paid_amt = float(r["paid_amt"] or 0)
+                if net_payable == 0 and requested_amt == 0 and paid_amt == 0:
+                    continue
+                # செலுத்தப்பட்டிருந்தால் Paid தொகை அடிப்படையில் (Paid − Net);
+                # இன்னும் செலுத்தவில்லை என்றால் Requested − Net அடிப்படையில்.
+                if paid_amt > 0:
+                    basis = "PAID"
+                    difference = paid_amt - net_payable
+                else:
+                    basis = "REQUESTED"
+                    difference = requested_amt - net_payable
+                if abs(difference) < 0.005:
+                    continue
+                q = r["quarter"] or ""
+                if q not in per_cache:
+                    try:
+                        per_cache[q] = effective_periodicity_map(cur, q)
+                    except Exception:
+                        per_cache[q] = {}
+                inv_date = r.get("invoice_date")
+                result.append(
+                    {
+                        "sno": r["sno"] or "",
+                        "magazine": part_label(magazine, r["part"], r["months"], r["quarter"]),
+                        "quarter": q,
+                        "invoiceNo": r["invoice_no"] or "",
+                        "invoiceDate": inv_date.strftime("%d/%m/%Y") if inv_date else "",
+                        "netPayable": net_payable,
+                        "requestedAmt": requested_amt,
+                        "paidAmt": paid_amt,
+                        "difference": difference,
+                        "basis": basis,
+                        "status": "EXCESS" if difference > 0 else "SHORT",
+                        # கிளிக் செய்யும் விவரத்திற்கு
+                        "libraries": int(r["subscriptions"] or 0),
+                        "issuePrice": float(r["issue_price"] or 0),
+                        "periodicity": per_cache[q].get(magazine, ""),
+                        "qtrIssues": int(r["qtr_issues"] or 0),
+                        "totalIssues": int(r["total_issues"] or 0),
+                        "actualCost": float(r["actual_cost"] or 0),
+                        "nonSupply": int(r["non_supply"] or 0),
+                        "deduction": float(r["deduction"] or 0),
+                    }
+                )
         return jsonify({"success": True, "rows": result})
     finally:
         conn.close()
