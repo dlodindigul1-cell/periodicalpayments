@@ -4230,7 +4230,8 @@ def api_amount_mismatch():
                 else:
                     basis = "REQUESTED"
                     difference = requested_amt - net_payable
-                if abs(difference) < 0.005:
+                # ₹1-க்குக் குறைவான வித்தியாசத்தைக் காட்ட வேண்டாம்
+                if round(abs(difference), 2) < 1:
                     continue
                 q = r["quarter"] or ""
                 if q not in per_cache:
